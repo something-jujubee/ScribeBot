@@ -1,0 +1,16 @@
+services:
+  scribe-bot:
+    build: .
+    container_name: scribe-bot
+    restart: always
+    env_file: config.env
+    volumes:
+      - .:/app
+      - /home/pbr/obsidian:/app/obsidian
+      - /home/pbr/apps/scribe-bot/downloads:/app/downloads
+      - /home/pbr/apps/scribe-bot/frames:/app/frames
+      - /home/pbr/scribe-inbox:/app/inbox
+    network_mode: bridge
+    cpus: '2.0'
+    mem_limit: 2G
+    mem_reservation: 512M

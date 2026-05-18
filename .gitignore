@@ -1,0 +1,31 @@
+# Secrets
+config.env
+*.env
+
+# Downloads and temp files
+downloads/*
+!downloads/.gitkeep
+frames/*
+!frames/.gitkeep
+inbox/*
+!inbox/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Obsidian output (generated notes)
+obsidian/
+
+# Cookies
+cookies.txt
+*.cookies.txt
+www.*_cookies.txt
+
+# Build notes
+build_note.md
+
+# Docker
+home/
