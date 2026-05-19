@@ -16,6 +16,7 @@ CURRENT_JOB = {
     "total_chunks": None,
     "start_time": None,
     "last_update": None,
+    "saved_path": None,
 }
 
 def reset_job():
@@ -27,6 +28,7 @@ def reset_job():
         "total_chunks": None,
         "start_time": None,
         "last_update": None,
+        "saved_path": None,
     })
 
 def start_job(file_name, total_chunks=None):
@@ -39,6 +41,7 @@ def start_job(file_name, total_chunks=None):
         "total_chunks": total_chunks,
         "start_time": now,
         "last_update": now,
+        "saved_path": None,
     })
 
 def update_job_step(step, chunk=None):

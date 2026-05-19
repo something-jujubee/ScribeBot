@@ -85,7 +85,7 @@ User (Telegram)
 | Command | Description |
 |---------|-------------|
 | `/start` | Show welcome message and available commands |
-| `/status` | Show active job + queue depth & list of queued items |
+| `/status` | Show active job: filename, step, chunk progress, elapsed time, **and saved HTML path** |
 | `/stop` | Cancel the active job, or cancel all queued jobs for this chat |
 | `/scan` | List files in the server inbox (`/home/pbr/scribe-inbox/`) for processing |
 

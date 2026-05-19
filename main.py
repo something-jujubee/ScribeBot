@@ -230,6 +230,7 @@ async def _process_video(update, context, url, status_msg, is_retry=False, mode=
     # ── Normal short-video pipeline ─────────────────────────────────
 
     PROCESSING_STATUS["active"] = True
+    start_job(url)
     video_file = None
     all_frames = []
     selected_frames = []
@@ -308,6 +309,7 @@ async def _process_video(update, context, url, status_msg, is_retry=False, mode=
         _cleanup_media(audio_file, video_file, all_frames)
 
         display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        CURRENT_JOB["saved_path"] = display_path
         response_text = (
             f"✅ ScribeBot Done!\n\n"
             f"Title: {title}\n"
@@ -330,6 +332,7 @@ async def _process_video(update, context, url, status_msg, is_retry=False, mode=
 
     finally:
         PROCESSING_STATUS["active"] = False
+        reset_job()  # clear current job tracking
         PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
         logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
         await asyncio.sleep(COOLDOWN_SECONDS)
@@ -357,6 +360,7 @@ async def _process_webpage(update, context, url, status_msg):
     """
 
     PROCESSING_STATUS["active"] = True
+    start_job(url)
     scraped = None
 
     try:
@@ -396,6 +400,7 @@ async def _process_webpage(update, context, url, status_msg):
                 shutil.rmtree(temp_dir, ignore_errors=True)
 
         display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        CURRENT_JOB["saved_path"] = display_path
         response_text = (
             f"✅ ScribeBot Done!\n\n"
             f"Title: {title}\n"
@@ -426,6 +431,7 @@ async def _process_webpage(update, context, url, status_msg):
 
     finally:
         PROCESSING_STATUS["active"] = False
+        reset_job()  # clear current job tracking
         PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
         logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
         await asyncio.sleep(COOLDOWN_SECONDS)
@@ -558,6 +564,7 @@ async def _process_uploaded_file(status_msg, local_path, file_name, is_video, do
     # ── Normal short-file pipeline ─────────────────────────────────
 
     PROCESSING_STATUS["active"] = True
+    start_job(file_name)
     all_frames = []
     selected_frames = []
     transcript = ""
@@ -629,6 +636,7 @@ async def _process_uploaded_file(status_msg, local_path, file_name, is_video, do
         _cleanup_media(None, local_path, all_frames)
 
         display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        CURRENT_JOB["saved_path"] = display_path
         response_text = (
             f"✅ ScribeBot Done!\n\n"
             f"Title: {title}\n"
@@ -647,6 +655,7 @@ async def _process_uploaded_file(status_msg, local_path, file_name, is_video, do
 
     finally:
         PROCESSING_STATUS["active"] = False
+        reset_job()  # clear current job tracking
         PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
         logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
         await asyncio.sleep(COOLDOWN_SECONDS)
@@ -769,6 +778,7 @@ async def _process_chunked_media(status_msg, media_path, source_name, is_video=F
         temp_frames = []
 
         display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        CURRENT_JOB["saved_path"] = display_path
         update_job_step("Done!")
         await update_status(status_msg, "✅ Done!", progress=100)
         response_text = (
@@ -801,8 +811,8 @@ async def _process_chunked_media(status_msg, media_path, source_name, is_video=F
             except Exception:
                 pass
         PROCESSING_STATUS["active"] = False
-        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
         reset_job()  # clear current job tracking
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
         logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
         await asyncio.sleep(COOLDOWN_SECONDS)
 
@@ -994,10 +1004,13 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chunk_info = ""
         if CURRENT_JOB.get("total_chunks"):
             chunk_info = f"\n📊 Chunk: {CURRENT_JOB['chunk'] or 0} / {CURRENT_JOB['total_chunks']}"
+        saved_info = ""
+        if CURRENT_JOB.get("saved_path"):
+            saved_info = f"\n💾 Saved: {CURRENT_JOB['saved_path']}"
         lines.append(
             f"⏳ ScribeBot is working...\n\n"
             f"📁 File: {CURRENT_JOB.get('file_name', 'unknown')}\n"
-            f"🔄 Step: {CURRENT_JOB.get('step', '...')}{chunk_info}\n"
+            f"🔄 Step: {CURRENT_JOB.get('step', '...')}{chunk_info}{saved_info}\n"
             f"⏱️ Elapsed: {elapsed_str}"
         )
     else:
