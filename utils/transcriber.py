@@ -5,6 +5,7 @@ from faster_whisper import WhisperModel
 DEFAULT_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "small")
 DEFAULT_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 DEFAULT_COMPUTE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+DEFAULT_LANGUAGE = os.getenv("WHISPER_LANGUAGE", None)  # None = auto-detect; 'en' = force English
 DEFAULT_BEAM = int(os.getenv("WHISPER_BEAM_SIZE", "1"))
 DEFAULT_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "0"))  # 0 = faster-whisper auto
 
@@ -34,10 +35,10 @@ def transcribe(audio_path: str) -> str:
 
     segments, info = model.transcribe(
         audio_path,
-        language=None,               # auto-detect
-        beam_size=DEFAULT_BEAM,       # 1 = greedy, faster on CPU
+        language=DEFAULT_LANGUAGE,
+        beam_size=DEFAULT_BEAM,
         condition_on_previous_text=True,
-        vad_filter=True,             # skip silence via Silero VAD
+        vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 500},
     )
 

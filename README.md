@@ -216,7 +216,8 @@ OLLAMA_MODEL=gemini-3-flash-preview:cloud
 WHISPER_MODEL=small
 WHISPER_DEVICE=cpu
 WHISPER_COMPUTE_TYPE=int8
-DEFAULT_CPU_THREADS=0          # 0 = faster-whisper auto
+WHISPER_LANGUAGE=None      # 'en' = force English, 'ms' = Malay, None = auto-detect
+DEFAULT_CPU_THREADS=0      # 0 = faster-whisper auto
 INBOX_PATH=/app/inbox/
 OBSIDIAN_PATH=/app/obsidian/
 ```
