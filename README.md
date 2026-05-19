@@ -24,26 +24,59 @@ Built for personal use on a low-power homeserver (Intel i5-8500T, 2 CPU cores, 2
 ## Architecture
 
 ```
-┌─────────────┐      ┌──────────────┐      ┌─────────────────┐
-│  Telegram   │──────▶│   ScribeBot  │──────▶│  faster-whisper │
-│  (Uploads   │      │  (Python/    │      │   (CPU, int8)   │
-│   / URLs)   │      │   python-    │      └─────────────────┘
-└─────────────┘      │   telegram)  │                │
-                     └──────────────┘                ▼
-                            │              ┌─────────────────┐
-                            ▼              │   Segmenter     │
-                     ┌──────────────┐      │   (ffmpeg)      │
-                     │   Ollama     │◀─────┘   >5min splits  │
-                     │  (gemini-3-  │      └─────────────────┘
-                     │   flash)     │
-                     └──────────────┘
-                            │
-                            ▼
-                     ┌──────────────┐
-                     │   Obsidian   │
-                     │   HTML Notes │
-                     └──────────────┘
+User (Telegram)
+       │
+       ▼
+┌─────────────────┐    ┌─────────────────┐
+│  URL / Upload   │    │   /scan inbox   │
+│  (mode select)  │    │  (file select)  │
+└────────┬────────┘    └────────┬────────┘
+         │                      │
+         └──────────┬───────────┘
+                    ▼
+          ┌─────────────────┐
+          │    JobQueue     │  ◀──  FIFO async queue
+          │  (JobSpec obj)  │       (handles all sources)
+          └────────┬────────┘
+                   │
+                   ▼
+          ┌─────────────────┐
+          │   Worker Loop   │  ◀──  background asyncio task
+          │  sequential run │       (acquires PROCESSING_LOCK)
+          └────────┬────────┘
+                   │
+     ┌─────────────┼─────────────┐
+     │             │             │
+     ▼             ▼             ▼
+┌────────┐   ┌─────────┐   ┌───────────┐
+│_process│   │_process │   │_process   │
+│_video   │   │_uploaded│   │_webpage   │
+│         │   │_file    │   │           │
+└────┬────┘   └────┬────┘   └─────┬─────┘
+     │             │              │
+     │    ┌────────┴──────────────┤
+     │    │                       │
+     ▼    ▼                       ▼
+┌─────────────────┐    ┌─────────────────┐
+│faster-whisper   │    │   Segmenter     │
+│(transcription)  │    │ (ffmpeg chunk)  │
+└────────┬────────┘    └────────┬────────┘
+         │                      │
+         └──────────┬───────────┘
+                    ▼
+           ┌─────────────────┐
+           │     Ollama      │
+           │ (gemini-3-flash)│
+           └────────┬────────┘
+                    │
+                    ▼
+           ┌─────────────────┐
+           │   Obsidian      │
+           │  HTML Notes     │
+           └─────────────────┘
 ```
+
+**Key change (v1.1):** All incoming requests now enqueue into `JobQueue` instead of blocking on `PROCESSING_LOCK`. A background `worker_loop` dequeues and runs jobs one-at-a-time. This means you can `/scan`, choose a file, `/scan` again, and drop a URL while the first job is still processing — they queue up and run sequentially.
 
 ---
 
@@ -52,8 +85,8 @@ Built for personal use on a low-power homeserver (Intel i5-8500T, 2 CPU cores, 2
 | Command | Description |
 |---------|-------------|
 | `/start` | Show welcome message and available commands |
-| `/status` | Show currently running job (file, step, chunk progress, elapsed time) |
-| `/stop` | Cancel the active transcription/summarization job |
+| `/status` | Show active job + queue depth & list of queued items |
+| `/stop` | Cancel the active job, or cancel all queued jobs for this chat |
 | `/scan` | List files in the server inbox (`/home/pbr/scribe-inbox/`) for processing |
 
 ---
@@ -163,6 +196,7 @@ A 1-hour file takes roughly 1 hour to process end-to-end with `small`.
 │   ├── ollama_client.py     # LLM summarization + chunk consolidation
 │   ├── obsidian.py          # HTML note generation
 │   ├── rate_limiter.py      # Job tracking for /status, /stop
+│   ├── job_queue.py         # Async FIFO queue + JobSpec dataclass
 │   ├── downloader.py        # URL media download (yt-dlp)
 │   └── ...                  # scraper, vision agent, etc.
 ├── downloads/               # Temp downloads (gitkeep, cleaned after use)
@@ -213,7 +247,7 @@ docker compose logs -f scribe-bot
 
 - **20 MB upload cap** — Telegram Bot API hard limit. Use `/scan` inbox for larger files.
 - **CPU-bound transcription** — No GPU on this server. Long files take time.
-- **No multi-user isolation** — Built for single-owner use. Job state is global.
+- **No multi-user isolation** — Built for single-owner use. Job state is global, but queue is FIFO across all chats.
 - **Indirect file hosts** — JumpShare, Filemail, WeTransfer, etc. serve viewer pages, not direct files. The bot cannot download from these.
 
 ---

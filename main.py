@@ -24,6 +24,7 @@ from utils.ollama_client import (
 from utils.transcriber import async_transcribe as transcribe_audio
 from utils.obsidian import save_as_html, save_webpage_as_html, save_uploaded_as_html, save_consolidated_chunks_html
 from utils.rate_limiter import PROCESSING_LOCK, PROCESSING_STATUS, COOLDOWN_SECONDS, CURRENT_JOB, reset_job, start_job, update_job_step
+from utils.job_queue import get_job_queue, JobSpec
 from utils.scraper import is_media_url, scrape_url
 from utils.segmenter import (
     get_media_duration,
@@ -41,6 +42,8 @@ DOWNLOADS_PATH = os.getenv("DOWNLOADS_PATH")
 COOKIES_FILE = os.getenv("COOKIES_FILE")
 FRAMES_PATH = os.getenv("FRAMES_PATH", "/app/frames")
 INBOX_PATH = os.getenv("INBOX_PATH", "/app/inbox")
+
+job_queue = get_job_queue()
 
 current_model = os.getenv("DEFAULT_MODEL", "gemini-2.0-flash-lite")
 
@@ -82,12 +85,6 @@ async def model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ════════════════════════════════════════════════════════════════════
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if PROCESSING_STATUS["active"]:
-        await update.message.reply_text(
-            "⏳ I'm still crunching the last request, give me a second!"
-        )
-        return
-
     url = update.message.text
     if not url.startswith("http"):
         await update.message.reply_text("Please send a valid URL.")
@@ -131,16 +128,28 @@ async def mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     url = stored["url"]
     is_media = stored.get("is_media", True)
+    status_msg = query.message
 
     if is_media:
         label = "Full Note" if mode == "full" else "Audio Only" if mode == "audio" else "Transcript Only"
         await query.edit_message_text(f"⏳ Processing with {label} mode...")
-        status_msg = query.message
-        await process_video(query, context, url, status_msg, mode=mode)
+        job = JobSpec(
+            source_type="url_media",
+            chat_id=update.effective_chat.id,
+            url=url,
+            mode=mode,
+            status_msg=status_msg,
+        )
     else:
         await query.edit_message_text("⏳ Scraping and summarizing webpage...")
-        status_msg = query.message
-        await process_webpage(query, context, url, status_msg)
+        job = JobSpec(
+            source_type="webpage",
+            chat_id=update.effective_chat.id,
+            url=url,
+            status_msg=status_msg,
+        )
+    pos = job_queue.enqueue(job)
+    await status_msg.reply_text(f"⚖️ Queued. Position: {pos}", parse_mode=None)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -186,7 +195,7 @@ def _url_hash(url):
     return hashlib.sha256(url.encode()).hexdigest()[:16]
 
 
-async def process_video(update, context, url, status_msg, is_retry=False, mode="full"):
+async def _process_video(update, context, url, status_msg, is_retry=False, mode="full"):
     """
     mode: 'full'  -> audio + frames + summary
           'audio' -> audio only (no video download, no frames)
@@ -216,118 +225,114 @@ async def process_video(update, context, url, status_msg, is_retry=False, mode="
         # cleanup audio since chunked will use video (which contains audio)
         if video_file and audio_file and os.path.exists(audio_file):
             os.remove(audio_file)
-        return await process_chunked_media(status_msg, media_path, url, is_video=is_video)
+        return await _process_chunked_media(status_msg, media_path, url, is_video=is_video)
 
     # ── Normal short-video pipeline ─────────────────────────────────
-    if PROCESSING_LOCK.locked():
-        await status_msg.reply_text("⏳ I'm still crunching the last request, give me a second!")
-        return
 
-    async with PROCESSING_LOCK:
-        PROCESSING_STATUS["active"] = True
-        video_file = None
-        all_frames = []
-        selected_frames = []
-        transcript = ""
+    PROCESSING_STATUS["active"] = True
+    video_file = None
+    all_frames = []
+    selected_frames = []
+    transcript = ""
 
-        try:
-            # ── 1. Download video for frames (full mode only) ───────────
-            if mode == "full":
-                try:
-                    await update_status(status_msg, "🎬 Downloading video for screenshots...")
-                    video_file, _ = download_video_lowres(url, DOWNLOADS_PATH, COOKIES_FILE)
-                except Exception as e:
-                    logger.warning(f"Video download failed: {e}")
-                    video_file = None
-
-                # ── 2. Extract frames with dynamic interval ──────────────
-                if video_file:
-                    try:
-                        await update_status(status_msg, "🖼 Extracting frames from video...")
-                        all_frames = await extract_frames(video_file, FRAMES_PATH)
-                        logger.info(f"Extracted {len(all_frames)} frames")
-                    except Exception as e:
-                        logger.warning(f"Frame extraction failed: {e}")
-                        all_frames = []
-
-            # ── 3. Transcribe audio with faster-whisper ─────────────────
-            await update_status(status_msg, "🎙 Transcribing audio with faster-whisper...")
+    try:
+        # ── 1. Download video for frames (full mode only) ───────────
+        if mode == "full":
             try:
-                transcript = await transcribe_audio(audio_file)
-                logger.info(f"Transcribed {len(transcript)} chars")
+                await update_status(status_msg, "🎬 Downloading video for screenshots...")
+                video_file, _ = download_video_lowres(url, DOWNLOADS_PATH, COOKIES_FILE)
             except Exception as e:
-                logger.error(f"Transcription failed: {e}")
-                await update_status(status_msg, "⚠️ Transcription failed. Returning raw audio note.")
-                transcript = f"[Transcription failed: {e}]\n\n[AUDIO NOT TRANSCRIBED — manually review video.]"
+                logger.warning(f"Video download failed: {e}")
+                video_file = None
 
-            # RAW mode: return transcript only
-            if mode == "raw":
-                _cleanup_media(audio_file, video_file, all_frames)
-                response_text = f"📝 Transcript:\n\n{transcript[:3500]}"
-                await status_msg.reply_text(response_text, parse_mode=None)
-                return
-
-            # ── 4. Select key frames with Ollama vision ────────────────
-            if all_frames:
-                await update_status(status_msg, f"🧠 Analyzing {len(all_frames)} frames with Ollama...")
+            # ── 2. Extract frames with dynamic interval ──────────────
+            if video_file:
                 try:
-                    selected_frames = await select_key_frames(all_frames, max_select=3)
-                    logger.info(f"Selected {len(selected_frames)} key frames")
+                    await update_status(status_msg, "🖼 Extracting frames from video...")
+                    all_frames = await extract_frames(video_file, FRAMES_PATH)
+                    logger.info(f"Extracted {len(all_frames)} frames")
                 except Exception as e:
-                    logger.warning(f"Frame selection failed: {e}")
-                    selected_frames = []
+                    logger.warning(f"Frame extraction failed: {e}")
+                    all_frames = []
 
-            # ── 5. Summarize transcript (+ frames if any) ──────────────
-            await update_status(status_msg, "📝 Summarizing with Ollama...")
-            if selected_frames:
-                summary = await summarize_text(transcript, frame_paths=selected_frames)
-            else:
-                summary = await summarize_text(transcript)
-
-            # ── 6. Regenerate title if generic ─────────────────────────
-            if is_generic_title(title):
-                await update_status(status_msg, "🔍 Generating a better title via Ollama...")
-                generated = await generate_title(summary)
-                if generated and len(generated) > 5:
-                    title = generated
-
-            # ── 7. Extract tags ─────────────────────────────────────────
-            await update_status(status_msg, "🔖 Extracting tags via Ollama...")
-            hashtags = await extract_tags(title, summary)
-
-            # ── 8. Save as HTML with embedded screenshots ──────────────
-            await update_status(status_msg, "💾 Saving rich HTML note...")
-            file_saved_path = save_as_html(title, summary, url, OBSIDIAN_PATH, hashtags, frame_paths=selected_frames)
-
-            # ── 9. Cleanup ──────────────────────────────────────────────
-            _cleanup_media(audio_file, video_file, all_frames)
-
-            display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
-            response_text = (
-                f"✅ ScribeBot Done!\n\n"
-                f"Title: {title}\n"
-                f"Screenshots: {len(selected_frames)}\n"
-                f"Saved to: {display_path}\n\n"
-                f"{summary[:1500]}..."
-            )
-            await status_msg.reply_text(response_text, parse_mode=None)
-
+        # ── 3. Transcribe audio with faster-whisper ─────────────────
+        await update_status(status_msg, "🎙 Transcribing audio with faster-whisper...")
+        try:
+            transcript = await transcribe_audio(audio_file)
+            logger.info(f"Transcribed {len(transcript)} chars")
         except Exception as e:
-            logger.error(f"ScribeBot error processing {url}: {e}")
+            logger.error(f"Transcription failed: {e}")
+            await update_status(status_msg, "⚠️ Transcription failed. Returning raw audio note.")
+            transcript = f"[Transcription failed: {e}]\n\n[AUDIO NOT TRANSCRIBED — manually review video.]"
+
+        # RAW mode: return transcript only
+        if mode == "raw":
             _cleanup_media(audio_file, video_file, all_frames)
+            response_text = f"📝 Transcript:\n\n{transcript[:3500]}"
+            await status_msg.reply_text(response_text, parse_mode=None)
+            return
 
-            h = _url_hash(url)
-            context.bot_data[h] = {"url": url, "is_media": True}
-            retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
-            error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
-            await update_status(status_msg, error_msg)
-            await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
+        # ── 4. Select key frames with Ollama vision ────────────────
+        if all_frames:
+            await update_status(status_msg, f"🧠 Analyzing {len(all_frames)} frames with Ollama...")
+            try:
+                selected_frames = await select_key_frames(all_frames, max_select=3)
+                logger.info(f"Selected {len(selected_frames)} key frames")
+            except Exception as e:
+                logger.warning(f"Frame selection failed: {e}")
+                selected_frames = []
 
-        finally:
-            PROCESSING_STATUS["active"] = False
-            PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
-            logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
-            await asyncio.sleep(COOLDOWN_SECONDS)
+        # ── 5. Summarize transcript (+ frames if any) ──────────────
+        await update_status(status_msg, "📝 Summarizing with Ollama...")
+        if selected_frames:
+            summary = await summarize_text(transcript, frame_paths=selected_frames)
+        else:
+            summary = await summarize_text(transcript)
+
+        # ── 6. Regenerate title if generic ─────────────────────────
+        if is_generic_title(title):
+            await update_status(status_msg, "🔍 Generating a better title via Ollama...")
+            generated = await generate_title(summary)
+            if generated and len(generated) > 5:
+                title = generated
+
+        # ── 7. Extract tags ─────────────────────────────────────────
+        await update_status(status_msg, "🔖 Extracting tags via Ollama...")
+        hashtags = await extract_tags(title, summary)
+
+        # ── 8. Save as HTML with embedded screenshots ──────────────
+        await update_status(status_msg, "💾 Saving rich HTML note...")
+        file_saved_path = save_as_html(title, summary, url, OBSIDIAN_PATH, hashtags, frame_paths=selected_frames)
+
+        # ── 9. Cleanup ──────────────────────────────────────────────
+        _cleanup_media(audio_file, video_file, all_frames)
+
+        display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        response_text = (
+            f"✅ ScribeBot Done!\n\n"
+            f"Title: {title}\n"
+            f"Screenshots: {len(selected_frames)}\n"
+            f"Saved to: {display_path}\n\n"
+            f"{summary[:1500]}..."
+        )
+        await status_msg.reply_text(response_text, parse_mode=None)
+
+    except Exception as e:
+        logger.error(f"ScribeBot error processing {url}: {e}")
+        _cleanup_media(audio_file, video_file, all_frames)
+
+        h = _url_hash(url)
+        context.bot_data[h] = {"url": url, "is_media": True}
+        retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
+
+    finally:
+        PROCESSING_STATUS["active"] = False
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
 
 def _cleanup_media(audio_file, video_file, frame_list):
@@ -345,89 +350,85 @@ def _cleanup_media(audio_file, video_file, frame_list):
 # Webpage / Reddit scraping pipeline
 # ════════════════════════════════════════════════════════════════════
 
-async def process_webpage(update, context, url, status_msg):
+async def _process_webpage(update, context, url, status_msg):
     """
     Scrape a webpage or Reddit thread, summarize with Ollama,
     and save as a self-contained HTML note with inline images + referenced links.
     """
-    if PROCESSING_LOCK.locked():
-        await status_msg.reply_text("⏳ I'm still crunching the last request, give me a second!")
-        return
 
-    async with PROCESSING_LOCK:
-        PROCESSING_STATUS["active"] = True
-        scraped = None
+    PROCESSING_STATUS["active"] = True
+    scraped = None
 
-        try:
-            # ── 1. Scrape ───────────────────────────────────────────────────
-            await update_status(status_msg, "🌐 Scraping webpage...")
-            scraped = scrape_url(url)
-            logger.info(f"Scraped {scraped.source_type}: {scraped.title} ({len(scraped.images)} images, {len(scraped.links)} links)")
+    try:
+        # ── 1. Scrape ───────────────────────────────────────────────────
+        await update_status(status_msg, "🌐 Scraping webpage...")
+        scraped = scrape_url(url)
+        logger.info(f"Scraped {scraped.source_type}: {scraped.title} ({len(scraped.images)} images, {len(scraped.links)} links)")
 
-            # ── 2. Summarize ──────────────────────────────────────────────
-            await update_status(status_msg, "📝 Summarizing with Ollama...")
-            summary = await summarize_article(
-                scraped.text,
-                source_type=scraped.source_type,
-                title=scraped.title,
-            )
+        # ── 2. Summarize ──────────────────────────────────────────────
+        await update_status(status_msg, "📝 Summarizing with Ollama...")
+        summary = await summarize_article(
+            scraped.text,
+            source_type=scraped.source_type,
+            title=scraped.title,
+        )
 
-            # ── 3. Generate title (if generic or empty) ──────────────────
-            title = scraped.title
-            if not title or is_generic_title(title) or len(title) < 10:
-                await update_status(status_msg, "🔍 Generating a better title via Ollama...")
-                generated = await generate_title(summary)
-                if generated and len(generated) > 5:
-                    title = generated
+        # ── 3. Generate title (if generic or empty) ──────────────────
+        title = scraped.title
+        if not title or is_generic_title(title) or len(title) < 10:
+            await update_status(status_msg, "🔍 Generating a better title via Ollama...")
+            generated = await generate_title(summary)
+            if generated and len(generated) > 5:
+                title = generated
 
-            # ── 4. Extract tags ────────────────────────────────────────────
-            await update_status(status_msg, "🔖 Extracting tags via Ollama...")
-            hashtags = await extract_tags(title, summary)
+        # ── 4. Extract tags ────────────────────────────────────────────
+        await update_status(status_msg, "🔖 Extracting tags via Ollama...")
+        hashtags = await extract_tags(title, summary)
 
-            # ── 5. Save as HTML ────────────────────────────────────────────
-            await update_status(status_msg, "💾 Saving rich HTML note...")
-            file_saved_path = save_webpage_as_html(scraped, OBSIDIAN_PATH, hashtags)
+        # ── 5. Save as HTML ────────────────────────────────────────────
+        await update_status(status_msg, "💾 Saving rich HTML note...")
+        file_saved_path = save_webpage_as_html(scraped, OBSIDIAN_PATH, hashtags)
 
-            # ── 6. Cleanup temp image dirs ───────────────────────────────
-            if scraped.images:
+        # ── 6. Cleanup temp image dirs ───────────────────────────────
+        if scraped.images:
+            temp_dir = os.path.dirname(scraped.images[0]["path"])
+            if temp_dir and os.path.isdir(temp_dir) and temp_dir.startswith(tempfile.gettempdir()):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+        display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        response_text = (
+            f"✅ ScribeBot Done!\n\n"
+            f"Title: {title}\n"
+            f"Type: {scraped.source_type.title()}\n"
+            f"Images: {len(scraped.images)}\n"
+            f"Links: {len(scraped.links)}\n"
+            f"Saved to: {display_path}\n\n"
+            f"{summary[:1500]}..."
+        )
+        await status_msg.reply_text(response_text, parse_mode=None)
+
+    except Exception as e:
+        logger.error(f"ScribeBot error scraping {url}: {e}")
+        if scraped and scraped.images:
+            try:
                 temp_dir = os.path.dirname(scraped.images[0]["path"])
-                if temp_dir and os.path.isdir(temp_dir) and temp_dir.startswith(tempfile.gettempdir()):
+                if temp_dir and os.path.isdir(temp_dir):
                     shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
 
-            display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
-            response_text = (
-                f"✅ ScribeBot Done!\n\n"
-                f"Title: {title}\n"
-                f"Type: {scraped.source_type.title()}\n"
-                f"Images: {len(scraped.images)}\n"
-                f"Links: {len(scraped.links)}\n"
-                f"Saved to: {display_path}\n\n"
-                f"{summary[:1500]}..."
-            )
-            await status_msg.reply_text(response_text, parse_mode=None)
+        h = _url_hash(url)
+        context.bot_data[h] = {"url": url, "is_media": False}
+        retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
 
-        except Exception as e:
-            logger.error(f"ScribeBot error scraping {url}: {e}")
-            if scraped and scraped.images:
-                try:
-                    temp_dir = os.path.dirname(scraped.images[0]["path"])
-                    if temp_dir and os.path.isdir(temp_dir):
-                        shutil.rmtree(temp_dir, ignore_errors=True)
-                except Exception:
-                    pass
-
-            h = _url_hash(url)
-            context.bot_data[h] = {"url": url, "is_media": False}
-            retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
-            error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
-            await update_status(status_msg, error_msg)
-            await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
-
-        finally:
-            PROCESSING_STATUS["active"] = False
-            PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
-            logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
-            await asyncio.sleep(COOLDOWN_SECONDS)
+    finally:
+        PROCESSING_STATUS["active"] = False
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -439,12 +440,6 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     Handle video, audio, voice, and document files sent directly via Telegram.
     Downloads the file immediately, stores local path, then offers processing modes.
     """
-    if PROCESSING_STATUS["active"]:
-        await update.message.reply_text(
-            "⏳ I'm still crunching the last request, give me a second!"
-        )
-        return
-
     message = update.message
     file_obj = None
     file_name = None
@@ -532,10 +527,20 @@ async def upload_mode_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     await query.edit_message_text(f"⏳ Processing {file_name}...")
     status_msg = query.message
-    await process_uploaded_file(status_msg, local_path, file_name, is_video, do_summary=(mode == "summary"))
+    job = JobSpec(
+        source_type="upload",
+        chat_id=query.message.chat_id,
+        local_path=local_path,
+        file_name=file_name,
+        is_video=is_video,
+        do_summary=(mode == "summary"),
+        status_msg=status_msg,
+    )
+    pos = job_queue.enqueue(job)
+    await status_msg.reply_text(f"⚖️ Queued. Position: {pos}", parse_mode=None)
 
 
-async def process_uploaded_file(status_msg, local_path, file_name, is_video, do_summary=True):
+async def _process_uploaded_file(status_msg, local_path, file_name, is_video, do_summary=True):
     """
     Process an already-downloaded file: transcribe audio, optionally extract frames,
     summarize, and save as HTML.
@@ -548,114 +553,110 @@ async def process_uploaded_file(status_msg, local_path, file_name, is_video, do_
 
     if duration > 300 and do_summary:
         await update_status(status_msg, f"⏱ Detected {duration/60:.0f} min file. Switching to chunked processing...")
-        return await process_chunked_media(status_msg, local_path, f"Telegram upload — {file_name}", is_video=is_video)
+        return await _process_chunked_media(status_msg, local_path, f"Telegram upload — {file_name}", is_video=is_video)
 
     # ── Normal short-file pipeline ─────────────────────────────────
-    if PROCESSING_LOCK.locked():
-        await status_msg.reply_text("⏳ I'm still crunching the last request, give me a second!")
-        return
 
-    async with PROCESSING_LOCK:
-        PROCESSING_STATUS["active"] = True
-        all_frames = []
-        selected_frames = []
-        transcript = ""
+    PROCESSING_STATUS["active"] = True
+    all_frames = []
+    selected_frames = []
+    transcript = ""
 
-        try:
-            # ── 1. Extract frames from video (summary mode only) ─────────
-            if is_video and do_summary:
-                try:
-                    await update_status(status_msg, "🖼 Extracting frames from video...")
-                    all_frames = await extract_frames(local_path, FRAMES_PATH)
-                    logger.info(f"Extracted {len(all_frames)} frames from uploaded video")
-                except Exception as e:
-                    logger.warning(f"Frame extraction failed for uploaded video: {e}")
-                    all_frames = []
-
-            # ── 2. Transcribe audio with faster-whisper ─────────────────
-            await update_status(status_msg, "🎙 Transcribing audio with faster-whisper...")
+    try:
+        # ── 1. Extract frames from video (summary mode only) ─────────
+        if is_video and do_summary:
             try:
-                transcript = await transcribe_audio(local_path)
-                logger.info(f"Transcribed {len(transcript)} chars")
+                await update_status(status_msg, "🖼 Extracting frames from video...")
+                all_frames = await extract_frames(local_path, FRAMES_PATH)
+                logger.info(f"Extracted {len(all_frames)} frames from uploaded video")
             except Exception as e:
-                logger.error(f"Transcription failed: {e}")
-                await update_status(status_msg, "⚠️ Transcription failed.")
-                transcript = f"[Transcription failed: {e}]\n\n[AUDIO NOT TRANSCRIBED — manually review file.]"
+                logger.warning(f"Frame extraction failed for uploaded video: {e}")
+                all_frames = []
 
-            # RAW mode: return transcript only
-            if not do_summary:
-                _cleanup_media(None, None, all_frames)
-                response_text = f"📝 Transcript:\n\n{transcript[:3500]}"
-                await status_msg.reply_text(response_text, parse_mode=None)
-                return
-
-            # ── 3. Select key frames with Ollama vision ────────────────
-            if all_frames:
-                await update_status(status_msg, f"🧠 Analyzing {len(all_frames)} frames with Ollama...")
-                try:
-                    selected_frames = await select_key_frames(all_frames, max_select=3)
-                    logger.info(f"Selected {len(selected_frames)} key frames")
-                except Exception as e:
-                    logger.warning(f"Frame selection failed: {e}")
-                    selected_frames = []
-
-            # ── 4. Summarize transcript (+ frames if any) ──────────────
-            await update_status(status_msg, "📝 Summarizing with Ollama...")
-            if selected_frames:
-                summary = await summarize_text(transcript, frame_paths=selected_frames)
-            else:
-                summary = await summarize_text(transcript)
-
-            # ── 5. Generate title ─────────────────────────────────────
-            title = file_name
-            await update_status(status_msg, "🔍 Generating a better title via Ollama...")
-            generated = await generate_title(summary)
-            if generated and len(generated) > 5:
-                title = generated
-
-            # ── 6. Extract tags ─────────────────────────────────────────
-            await update_status(status_msg, "🔖 Extracting tags via Ollama...")
-            hashtags = await extract_tags(title, summary)
-
-            # ── 7. Save as HTML with embedded screenshots ──────────────
-            await update_status(status_msg, "💾 Saving rich HTML note...")
-            file_saved_path = save_uploaded_as_html(
-                title, summary, file_name, OBSIDIAN_PATH, hashtags,
-                frame_paths=selected_frames, transcript=transcript,
-            )
-
-            # ── 8. Cleanup ─────────────────────────────────────────────
-            _cleanup_media(None, local_path, all_frames)
-
-            display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
-            response_text = (
-                f"✅ ScribeBot Done!\n\n"
-                f"Title: {title}\n"
-                f"Screenshots: {len(selected_frames)}\n"
-                f"Saved to: {display_path}\n\n"
-                f"{summary[:1500]}..."
-            )
-            await status_msg.reply_text(response_text, parse_mode=None)
-
+        # ── 2. Transcribe audio with faster-whisper ─────────────────
+        await update_status(status_msg, "🎙 Transcribing audio with faster-whisper...")
+        try:
+            transcript = await transcribe_audio(local_path)
+            logger.info(f"Transcribed {len(transcript)} chars")
         except Exception as e:
-            logger.error(f"ScribeBot error processing uploaded file {file_name}: {e}")
-            _cleanup_media(None, local_path, all_frames)
-            error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
-            await update_status(status_msg, error_msg)
-            await status_msg.reply_text(error_msg, parse_mode=None)
+            logger.error(f"Transcription failed: {e}")
+            await update_status(status_msg, "⚠️ Transcription failed.")
+            transcript = f"[Transcription failed: {e}]\n\n[AUDIO NOT TRANSCRIBED — manually review file.]"
 
-        finally:
-            PROCESSING_STATUS["active"] = False
-            PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
-            logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
-            await asyncio.sleep(COOLDOWN_SECONDS)
+        # RAW mode: return transcript only
+        if not do_summary:
+            _cleanup_media(None, None, all_frames)
+            response_text = f"📝 Transcript:\n\n{transcript[:3500]}"
+            await status_msg.reply_text(response_text, parse_mode=None)
+            return
+
+        # ── 3. Select key frames with Ollama vision ────────────────
+        if all_frames:
+            await update_status(status_msg, f"🧠 Analyzing {len(all_frames)} frames with Ollama...")
+            try:
+                selected_frames = await select_key_frames(all_frames, max_select=3)
+                logger.info(f"Selected {len(selected_frames)} key frames")
+            except Exception as e:
+                logger.warning(f"Frame selection failed: {e}")
+                selected_frames = []
+
+        # ── 4. Summarize transcript (+ frames if any) ──────────────
+        await update_status(status_msg, "📝 Summarizing with Ollama...")
+        if selected_frames:
+            summary = await summarize_text(transcript, frame_paths=selected_frames)
+        else:
+            summary = await summarize_text(transcript)
+
+        # ── 5. Generate title ─────────────────────────────────────
+        title = file_name
+        await update_status(status_msg, "🔍 Generating a better title via Ollama...")
+        generated = await generate_title(summary)
+        if generated and len(generated) > 5:
+            title = generated
+
+        # ── 6. Extract tags ─────────────────────────────────────────
+        await update_status(status_msg, "🔖 Extracting tags via Ollama...")
+        hashtags = await extract_tags(title, summary)
+
+        # ── 7. Save as HTML with embedded screenshots ──────────────
+        await update_status(status_msg, "💾 Saving rich HTML note...")
+        file_saved_path = save_uploaded_as_html(
+            title, summary, file_name, OBSIDIAN_PATH, hashtags,
+            frame_paths=selected_frames, transcript=transcript,
+        )
+
+        # ── 8. Cleanup ─────────────────────────────────────────────
+        _cleanup_media(None, local_path, all_frames)
+
+        display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        response_text = (
+            f"✅ ScribeBot Done!\n\n"
+            f"Title: {title}\n"
+            f"Screenshots: {len(selected_frames)}\n"
+            f"Saved to: {display_path}\n\n"
+            f"{summary[:1500]}..."
+        )
+        await status_msg.reply_text(response_text, parse_mode=None)
+
+    except Exception as e:
+        logger.error(f"ScribeBot error processing uploaded file {file_name}: {e}")
+        _cleanup_media(None, local_path, all_frames)
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None)
+
+    finally:
+        PROCESSING_STATUS["active"] = False
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
 
 # ════════════════════════════════════════════════════════════════════
 # Chunked media pipeline (> 5 min)
 # ════════════════════════════════════════════════════════════════════
 
-async def process_chunked_media(status_msg, media_path, source_name, is_video=False):
+async def _process_chunked_media(status_msg, media_path, source_name, is_video=False):
     """
     For media > 5 minutes: split into 5-min chunks, transcribe each,
     summarize each chunk, then consolidate all into one final note.
@@ -665,150 +666,209 @@ async def process_chunked_media(status_msg, media_path, source_name, is_video=Fa
     if chat_id and CANCEL_FLAGS.get(chat_id):
         CANCEL_FLAGS[chat_id] = False  # reset
 
-    if PROCESSING_LOCK.locked():
-        await status_msg.reply_text("⏳ I'm still crunching the last request, give me a second!")
-        return
 
-    async with PROCESSING_LOCK:
-        PROCESSING_STATUS["active"] = True
-        start_job(source_name, total_chunks=None)  # will set after split
-        all_transcript_parts = []
-        chunk_summaries = []
-        chunk_frames = []
+    PROCESSING_STATUS["active"] = True
+    start_job(source_name, total_chunks=None)  # will set after split
+    all_transcript_parts = []
+    chunk_summaries = []
+    chunk_frames = []
+    temp_chunks = []
+    temp_frames = []
+    original_deleted = False
+
+    try:
+        if _cancelled(chat_id):
+            raise CancelledError("User requested /stop")
+
+        # ── 1. Split into 5-minute chunks ────────────────────────────────
+        update_job_step("Splitting into chunks")
+        await update_status(status_msg, "✂️ Splitting into 5-minute chunks...", progress=5)
+        temp_chunks = await split_media_into_chunks(media_path, DOWNLOADS_PATH, chunk_seconds=300)
+        logger.info(f"Split into {len(temp_chunks)} chunks")
+        start_job(source_name, total_chunks=len(temp_chunks))  # update with chunk count
+
+        # Safe to delete original now that chunks exist on disk
+        if os.path.exists(media_path):
+            os.remove(media_path)
+            original_deleted = True
+            logger.info(f"Deleted original media: {media_path}")
+
+        # ── 2. Transcribe + summarize each chunk ───────────────────────
+        step_size = 90 / len(temp_chunks) if temp_chunks else 90
+        for i, chunk_path in enumerate(temp_chunks, 1):
+            label = f"Segment {i}/{len(temp_chunks)}"
+
+            if _cancelled(chat_id):
+                raise CancelledError("User requested /stop")
+
+            progress = 5 + (i - 1) * step_size
+            update_job_step(f"Transcribing {label}", chunk=i)
+            await update_status(status_msg, f"🎙 Transcribing {label}...", progress=progress)
+            try:
+                chunk_transcript = await transcribe_audio(chunk_path)
+                all_transcript_parts.append(f"--- {label} ---\n{chunk_transcript}")
+            except Exception as e:
+                logger.error(f"Chunk {i} transcription failed: {e}")
+                all_transcript_parts.append(f"--- {label} ---\n[Transcription failed: {e}]")
+                continue
+
+            if _cancelled(chat_id):
+                raise CancelledError("User requested /stop")
+
+            # Extract a frame from this chunk for vision context (if video)
+            frame_path = None
+            if is_video:
+                try:
+                    frame_path = os.path.join(FRAMES_PATH, f"chunk_{i:03d}.jpg")
+                    await extract_chunk_frame(chunk_path, frame_path)
+                    temp_frames.append(frame_path)
+                except Exception as e:
+                    logger.warning(f"Chunk {i} frame extraction failed: {e}")
+
+            progress = 5 + (i - 1) * step_size + step_size * 0.5
+            update_job_step(f"Summarizing {label}", chunk=i)
+            await update_status(status_msg, f"📝 Summarizing {label}...", progress=progress)
+            try:
+                result = await summarize_chunk(chunk_transcript, label, frame_path=frame_path)
+                chunk_summaries.append(result)
+                if frame_path and os.path.exists(frame_path):
+                    chunk_frames.append(frame_path)
+            except Exception as e:
+                logger.error(f"Chunk {i} summary failed: {e}")
+                chunk_summaries.append({"title": f"Segment {i}", "summary": f"[Summary failed: {e}]"})
+
+        # ── 3. Consolidate all chunk summaries ────────────────────────
+        if _cancelled(chat_id):
+            raise CancelledError("User requested /stop")
+        update_job_step("Consolidating summaries")
+        await update_status(status_msg, "🧠 Consolidating all segment summaries...", progress=95)
+        consolidated = await consolidate_summaries(chunk_summaries, source_name)
+        final_title = consolidated["title"]
+        final_summary = consolidated["summary"]
+        hashtags = consolidated["tags"]
+
+        # ── 4. Reassemble full transcript ─────────────────────────────
+        full_transcript = "\n\n".join(all_transcript_parts)
+
+        # ── 5. Save consolidated HTML note ────────────────────────────
+        if _cancelled(chat_id):
+            raise CancelledError("User requested /stop")
+        update_job_step("Saving final note")
+        await update_status(status_msg, "💾 Saving consolidated note...", progress=98)
+        file_saved_path = save_consolidated_chunks_html(
+            final_title, final_summary, chunk_summaries, source_name,
+            OBSIDIAN_PATH, hashtags,
+            frame_paths=chunk_frames[:5],  # max 5 chunk frames
+            transcript=full_transcript,
+        )
+
+        # ── 6. Cleanup temp chunks & frames ───────────────────────────
+        total_segments = len(temp_chunks)  # save before zeroing
+        await cleanup_chunks(temp_chunks, temp_frames)
         temp_chunks = []
         temp_frames = []
-        original_deleted = False
 
-        try:
-            if _cancelled(chat_id):
-                raise CancelledError("User requested /stop")
+        display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        update_job_step("Done!")
+        await update_status(status_msg, "✅ Done!", progress=100)
+        response_text = (
+            f"✅ ScribeBot Done!\n\n"
+            f"Title: {final_title}\n"
+            f"Segments: {total_segments}\n"
+            f"Saved to: {display_path}\n\n"
+            f"{final_summary[:1500]}..."
+        )
+        await status_msg.reply_text(response_text, parse_mode=None)
 
-            # ── 1. Split into 5-minute chunks ────────────────────────────────
-            update_job_step("Splitting into chunks")
-            await update_status(status_msg, "✂️ Splitting into 5-minute chunks...", progress=5)
-            temp_chunks = await split_media_into_chunks(media_path, DOWNLOADS_PATH, chunk_seconds=300)
-            logger.info(f"Split into {len(temp_chunks)} chunks")
-            start_job(source_name, total_chunks=len(temp_chunks))  # update with chunk count
+    except CancelledError:
+        logger.info(f"Cancelled processing for {source_name}")
+        await status_msg.reply_text("🛑 Processing cancelled by user.", parse_mode=None)
+    except Exception as e:
+        logger.error(f"ScribeBot error in chunked processing for {source_name}: {e}")
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None)
 
-            # Safe to delete original now that chunks exist on disk
-            if os.path.exists(media_path):
+    finally:
+        # Guaranteed cleanup: chunks, frames, and original if still present
+        if chat_id:
+            CANCEL_FLAGS.pop(chat_id, None)
+        await cleanup_chunks(temp_chunks, temp_frames)
+        if not original_deleted and os.path.exists(media_path):
+            try:
                 os.remove(media_path)
-                original_deleted = True
-                logger.info(f"Deleted original media: {media_path}")
+                logger.info(f"Finally cleanup: deleted original media {media_path}")
+            except Exception:
+                pass
+        PROCESSING_STATUS["active"] = False
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        reset_job()  # clear current job tracking
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
-            # ── 2. Transcribe + summarize each chunk ───────────────────────
-            step_size = 90 / len(temp_chunks) if temp_chunks else 90
-            for i, chunk_path in enumerate(temp_chunks, 1):
-                label = f"Segment {i}/{len(temp_chunks)}"
 
-                if _cancelled(chat_id):
-                    raise CancelledError("User requested /stop")
+# Thin wrappers for backward compat / direct callers
+async def process_video(update, context, url, status_msg, is_retry=False, mode="full"):
+    """Public API: acquires lock then delegates to _process_video"""
+    async with PROCESSING_LOCK:
+        return await _process_video(update, context, url, status_msg, is_retry, mode)
 
-                progress = 5 + (i - 1) * step_size
-                update_job_step(f"Transcribing {label}", chunk=i)
-                await update_status(status_msg, f"🎙 Transcribing {label}...", progress=progress)
-                try:
-                    chunk_transcript = await transcribe_audio(chunk_path)
-                    all_transcript_parts.append(f"--- {label} ---\n{chunk_transcript}")
-                except Exception as e:
-                    logger.error(f"Chunk {i} transcription failed: {e}")
-                    all_transcript_parts.append(f"--- {label} ---\n[Transcription failed: {e}]")
-                    continue
+async def process_chunked_media(status_msg, media_path, source_name, is_video=False):
+    """Public API: acquires lock then delegates to _process_chunked_media"""
+    async with PROCESSING_LOCK:
+        return await _process_chunked_media(status_msg, media_path, source_name, is_video)
 
-                if _cancelled(chat_id):
-                    raise CancelledError("User requested /stop")
+async def process_uploaded_file(status_msg, local_path, file_name, is_video, do_summary=True):
+    """Public API: acquires lock then delegates to _process_uploaded_file"""
+    async with PROCESSING_LOCK:
+        return await _process_uploaded_file(status_msg, local_path, file_name, is_video, do_summary)
 
-                # Extract a frame from this chunk for vision context (if video)
-                frame_path = None
-                if is_video:
-                    try:
-                        frame_path = os.path.join(FRAMES_PATH, f"chunk_{i:03d}.jpg")
-                        await extract_chunk_frame(chunk_path, frame_path)
-                        temp_frames.append(frame_path)
-                    except Exception as e:
-                        logger.warning(f"Chunk {i} frame extraction failed: {e}")
+async def process_webpage(update, context, url, status_msg):
+    """Public API: acquires lock then delegates to _process_webpage"""
+    async with PROCESSING_LOCK:
+        return await _process_webpage(update, context, url, status_msg)
 
-                progress = 5 + (i - 1) * step_size + step_size * 0.5
-                update_job_step(f"Summarizing {label}", chunk=i)
-                await update_status(status_msg, f"📝 Summarizing {label}...", progress=progress)
-                try:
-                    result = await summarize_chunk(chunk_transcript, label, frame_path=frame_path)
-                    chunk_summaries.append(result)
-                    if frame_path and os.path.exists(frame_path):
-                        chunk_frames.append(frame_path)
-                except Exception as e:
-                    logger.error(f"Chunk {i} summary failed: {e}")
-                    chunk_summaries.append({"title": f"Segment {i}", "summary": f"[Summary failed: {e}]"})
+# ─── Background worker ────────────────────────────────────────────────
 
-            # ── 3. Consolidate all chunk summaries ────────────────────────
-            if _cancelled(chat_id):
-                raise CancelledError("User requested /stop")
-            update_job_step("Consolidating summaries")
-            await update_status(status_msg, "🧠 Consolidating all segment summaries...", progress=95)
-            consolidated = await consolidate_summaries(chunk_summaries, source_name)
-            final_title = consolidated["title"]
-            final_summary = consolidated["summary"]
-            hashtags = consolidated["tags"]
+async def _run_job(app, job):
+    """Dispatch a single job to the correct internal pipeline."""
+    st = job.status_msg
+    try:
+        if job.source_type == "url_media":
+            class DummyUpdate:
+                pass
+            du = DummyUpdate()
+            du.callback_query = None
+            await _process_video(du, app, job.url, st, mode=job.mode or "full")
+        elif job.source_type == "webpage":
+            await _process_webpage(None, app, job.url, st)
+        elif job.source_type in ("upload", "scan"):
+            await _process_uploaded_file(st, job.local_path, job.file_name, job.is_video, job.do_summary)
+    except Exception as e:
+        logger.error(f"Worker job failed {job.job_id}: {e}")
+        try:
+            await st.reply_text(f"❌ Job failed: {e}", parse_mode=None)
+        except Exception:
+            pass
 
-            # ── 4. Reassemble full transcript ─────────────────────────────
-            full_transcript = "\n\n".join(all_transcript_parts)
-
-            # ── 5. Save consolidated HTML note ────────────────────────────
-            if _cancelled(chat_id):
-                raise CancelledError("User requested /stop")
-            update_job_step("Saving final note")
-            await update_status(status_msg, "💾 Saving consolidated note...", progress=98)
-            file_saved_path = save_consolidated_chunks_html(
-                final_title, final_summary, chunk_summaries, source_name,
-                OBSIDIAN_PATH, hashtags,
-                frame_paths=chunk_frames[:5],  # max 5 chunk frames
-                transcript=full_transcript,
-            )
-
-            # ── 6. Cleanup temp chunks & frames ───────────────────────────
-            total_segments = len(temp_chunks)  # save before zeroing
-            await cleanup_chunks(temp_chunks, temp_frames)
-            temp_chunks = []
-            temp_frames = []
-
-            display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
-            update_job_step("Done!")
-            await update_status(status_msg, "✅ Done!", progress=100)
-            response_text = (
-                f"✅ ScribeBot Done!\n\n"
-                f"Title: {final_title}\n"
-                f"Segments: {total_segments}\n"
-                f"Saved to: {display_path}\n\n"
-                f"{final_summary[:1500]}..."
-            )
-            await status_msg.reply_text(response_text, parse_mode=None)
-
-        except CancelledError:
-            logger.info(f"Cancelled processing for {source_name}")
-            await status_msg.reply_text("🛑 Processing cancelled by user.", parse_mode=None)
+async def worker_loop(app):
+    """Global FIFO worker that runs one job at a time."""
+    logger.info("Worker loop started")
+    while True:
+        try:
+            job = await job_queue.dequeue()
+            logger.info(f"Worker starting job {job.job_id} ({job.source_type})")
+            async with PROCESSING_LOCK:
+                await _run_job(app, job)
+            job_queue.mark_done()
+            logger.info(f"Worker finished job {job.job_id}")
         except Exception as e:
-            logger.error(f"ScribeBot error in chunked processing for {source_name}: {e}")
-            error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
-            await update_status(status_msg, error_msg)
-            await status_msg.reply_text(error_msg, parse_mode=None)
-
-        finally:
-            # Guaranteed cleanup: chunks, frames, and original if still present
-            if chat_id:
-                CANCEL_FLAGS.pop(chat_id, None)
-            await cleanup_chunks(temp_chunks, temp_frames)
-            if not original_deleted and os.path.exists(media_path):
-                try:
-                    os.remove(media_path)
-                    logger.info(f"Finally cleanup: deleted original media {media_path}")
-                except Exception:
-                    pass
-            PROCESSING_STATUS["active"] = False
-            PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
-            reset_job()  # clear current job tracking
-            logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
-            await asyncio.sleep(COOLDOWN_SECONDS)
-
+            logger.error(f"Worker error: {e}")
+            try:
+                job_queue.mark_done()
+            except Exception:
+                pass
+            await asyncio.sleep(5)
 
 async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -822,9 +882,9 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_media = stored.get("is_media", True)
     status_msg = await query.message.reply_text("🔄 Retrying with ScribeBot...")
     if is_media:
-        await process_video(query, context, url, status_msg, is_retry=True, mode="full")
+        await _process_video(query, context, url, status_msg, is_retry=True, mode="full")
     else:
-        await process_webpage(query, context, url, status_msg)
+        await _process_webpage(query, context, url, status_msg)
 
 
 async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -882,54 +942,78 @@ async def inbox_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await query.edit_message_text(f"⏳ Processing {file_name}...")
     status_msg = query.message
-    await process_uploaded_file(status_msg, file_path, file_name, is_video, do_summary=(mode == "summary"))
+    job = JobSpec(
+        source_type="scan",
+        chat_id=query.message.chat_id,
+        local_path=file_path,
+        file_name=file_name,
+        is_video=is_video,
+        do_summary=(mode == "summary"),
+        status_msg=status_msg,
+    )
+    pos = job_queue.enqueue(job)
+    await status_msg.reply_text(f"⚖️ Queued. Position: {pos}", parse_mode=None)
 
 
 async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    Cancel the current processing job for this chat.
+    Cancel the current processing job for this chat, or cancel queued jobs.
     """
     chat_id = update.effective_chat.id
     if _cancelled(chat_id):
         await update.message.reply_text("🛑 Stop already requested — waiting for current step to finish...")
         return
 
-    if not PROCESSING_STATUS.get("active"):
-        await update.message.reply_text("ℹ️ No active job to stop.")
+    if PROCESSING_STATUS.get("active"):
+        CANCEL_FLAGS[chat_id] = True
+        await update.message.reply_text("🛑 Stop requested. Cancelling after the current step...")
         return
 
-    CANCEL_FLAGS[chat_id] = True
-    await update.message.reply_text("🛑 Stop requested. Cancelling after the current step...")
+    cancelled = 0
+    for qj in list(job_queue.get_queued()):
+        if qj.chat_id == chat_id:
+            job_queue.cancel_job(qj.job_id)
+            cancelled += 1
+    if cancelled:
+        await update.message.reply_text(f"✅ Cancelled {cancelled} queued job(s).")
+    else:
+        await update.message.reply_text("ℹ️ No active or queued jobs to stop.")
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     Show the current processing status — file, step, chunk progress, elapsed time.
     """
-    if not CURRENT_JOB["active"]:
-        await update.message.reply_text(
-            "ℹ️ No active job right now.\n"
-            f"Last completed: {time.strftime('%H:%M:%S', time.localtime(PROCESSING_STATUS.get('last_complete_time', 0))) if PROCESSING_STATUS.get('last_complete_time') else 'never'}"
+    summary = job_queue.get_all_jobs_summary()
+    lines = []
+    if CURRENT_JOB["active"]:
+        elapsed = time.time() - CURRENT_JOB["start_time"]
+        minutes, seconds = divmod(int(elapsed), 60)
+        hours, minutes = divmod(minutes, 60)
+        elapsed_str = f"{hours}h {minutes}m {seconds}s" if hours else f"{minutes}m {seconds}s"
+        chunk_info = ""
+        if CURRENT_JOB.get("total_chunks"):
+            chunk_info = f"\n📊 Chunk: {CURRENT_JOB['chunk'] or 0} / {CURRENT_JOB['total_chunks']}"
+        lines.append(
+            f"⏳ ScribeBot is working...\n\n"
+            f"📁 File: {CURRENT_JOB.get('file_name', 'unknown')}\n"
+            f"🔄 Step: {CURRENT_JOB.get('step', '...')}{chunk_info}\n"
+            f"⏱️ Elapsed: {elapsed_str}"
         )
-        return
+    else:
+        lines.append("ℹ️ No active job right now.")
 
-    elapsed = time.time() - CURRENT_JOB["start_time"]
-    minutes, seconds = divmod(int(elapsed), 60)
-    hours, minutes = divmod(minutes, 60)
-    elapsed_str = f"{hours}h {minutes}m {seconds}s" if hours else f"{minutes}m {seconds}s"
+    if summary["total_queued"]:
+        lines.append(f"\n📬 Queue depth: {summary['total_queued']}")
+        for qj in summary["queued"]:
+            lines.append(f"  {qj['pos']}. {qj['name']}")
+    else:
+        lines.append("\nNo queued jobs.")
 
-    chunk_info = ""
-    if CURRENT_JOB.get("total_chunks"):
-        chunk_info = f"\n📊 Chunk: {CURRENT_JOB['chunk'] or 0} / {CURRENT_JOB['total_chunks']}"
-
-    msg = (
-        f"⏳ ScribeBot is working...\n\n"
-        f"📁 File: {CURRENT_JOB.get('file_name', 'unknown')}\n"
-        f"🔄 Step: {CURRENT_JOB.get('step', '...')}{chunk_info}\n"
-        f"⏱️ Elapsed: {elapsed_str}\n\n"
-        f"Use /stop to cancel."
-    )
-    await update.message.reply_text(msg, parse_mode=None)
+    last = PROCESSING_STATUS.get('last_complete_time')
+    if last:
+        lines.append(f"\nLast completed: {time.strftime('%H:%M:%S', time.localtime(last))}")
+    await update.message.reply_text("\n".join(lines), parse_mode=None)
 
 
 async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -942,7 +1026,10 @@ async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ════════════════════════════════════════════════════════════════════
 
 if __name__ == "__main__":
-    application = ApplicationBuilder().token(TG_TOKEN).build()
+    async def _post_init(app):
+        asyncio.create_task(worker_loop(app))
+
+    application = ApplicationBuilder().token(TG_TOKEN).post_init(_post_init).build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("scan", scan_command))
