@@ -9,10 +9,10 @@ from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
-from utils.downloader import download_audio, download_video_lowres
+from utils.downloader import download_audio, download_video_lowres, download_mp3, fetch_instagram
 from utils.frame_extractor import extract_frames
 from utils.ai_agent import is_generic_title
-from utils.ollama_client import (
+from utils.llm_router import (
     summarize_text,
     summarize_article,
     generate_title,
@@ -20,18 +20,23 @@ from utils.ollama_client import (
     select_key_frames,
     summarize_chunk,
     consolidate_summaries,
+    get_provider,
+    classify_category,
+    describe_image,
 )
 from utils.transcriber import async_transcribe as transcribe_audio
 from utils.obsidian import save_as_html, save_webpage_as_html, save_uploaded_as_html, save_consolidated_chunks_html
 from utils.rate_limiter import PROCESSING_LOCK, PROCESSING_STATUS, COOLDOWN_SECONDS, CURRENT_JOB, reset_job, start_job, update_job_step
 from utils.job_queue import get_job_queue, JobSpec
-from utils.scraper import is_media_url, scrape_url
+from utils.scraper import is_media_url, is_instagram_url, scrape_url
 from utils.segmenter import (
     get_media_duration,
     split_media_into_chunks,
     extract_chunk_frame,
     cleanup_chunks,
 )
+from utils.ocr import ocr_image, ocr_pdf
+from aiohttp import web
 
 # ── Load environment ───────────────────────────────────────────────
 load_dotenv("config.env")
@@ -42,10 +47,11 @@ DOWNLOADS_PATH = os.getenv("DOWNLOADS_PATH")
 COOKIES_FILE = os.getenv("COOKIES_FILE")
 FRAMES_PATH = os.getenv("FRAMES_PATH", "/app/frames")
 INBOX_PATH = os.getenv("INBOX_PATH", "/app/inbox")
+RESEARCH_PATH = os.getenv("RESEARCH_PATH", "/app/obsidian/Research/")
 
 job_queue = get_job_queue()
 
-current_model = os.getenv("DEFAULT_MODEL", "gemini-2.0-flash-lite")
+logger = logging.getLogger(__name__)
 
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO
@@ -58,26 +64,23 @@ logger = logging.getLogger(__name__)
 # ════════════════════════════════════════════════════════════════════
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    provider = get_provider()
     await update.message.reply_text(
         "Hi! I'm ScribeBot 🎙️. Send me a YouTube, TikTok, IG link and "
         "I'll turn it into a rich HTML note with screenshots and transcription. ✍️\n\n"
         "You can also send me video, audio, or voice messages directly. "
         "Long files (\u003e5 min) are auto-split into segments for full context preservation.\n\n"
         "I can also scrape Reddit posts and news articles — send me any link!\n\n"
-        "Backend: Ollama (Gemini 3 Flash via Ollama) + faster-whisper (local transcription)"
+        f"Backend: Ollama / {provider} + faster-whisper (local transcription)"
     )
 
 
 async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = f"Currently using: {current_model}\nBackend: Ollama (local)\nTranscription: faster-whisper (small, CPU int8)"
-    await update.message.reply_text(msg)
-
-
-async def model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    model_id = query.data.replace("model_", "")
-    await query.edit_message_text(f"Audio model set to: {model_id} (via Ollama)")
+    active = get_provider()
+    msg = (
+        f"🧠 Currently: Ollama / {active}\n"
+        f"• ★ Mistral (local Ollama) — default\n"
+    )
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -92,9 +95,16 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     h = _url_hash(url)
     is_media = is_media_url(url)
-    context.bot_data[h] = {"url": url, "is_media": is_media}
+    is_ig = is_instagram_url(url)
+    context.bot_data[h] = {"url": url, "is_media": is_media, "is_ig": is_ig}
 
-    if is_media:
+    if is_ig:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🎙️ Audio Summary", callback_data=f"mode_igaudio_{h}")],
+            [InlineKeyboardButton("🖼️ Audio + Screenshot Summary", callback_data=f"mode_igshots_{h}")],
+        ])
+        msg = "📥 ScribeBot got the Instagram link! Choose processing mode:"
+    elif is_media:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🖼️ Full Note (audio + screenshots)", callback_data=f"mode_full_{h}")],
             [InlineKeyboardButton("🎙️ Audio Only (no screenshots)", callback_data=f"mode_audio_{h}")],
@@ -129,6 +139,20 @@ async def mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = stored["url"]
     is_media = stored.get("is_media", True)
     status_msg = query.message
+
+    if stored.get("is_ig"):
+        label = "Audio Summary" if mode == "igaudio" else "Audio + Screenshot Summary"
+        await query.edit_message_text(f"⏳ Processing with {label}...")
+        job = JobSpec(
+            source_type="url_media",
+            chat_id=update.effective_chat.id,
+            url=url,
+            mode=mode,
+            status_msg=status_msg,
+        )
+        pos = job_queue.enqueue(job)
+        await status_msg.reply_text(f"⚖️ Queued. Position: {pos}", parse_mode=None)
+        return
 
     if is_media:
         label = "Full Note" if mode == "full" else "Audio Only" if mode == "audio" else "Transcript Only"
@@ -350,6 +374,112 @@ def _cleanup_media(audio_file, video_file, frame_list):
 
 
 # ════════════════════════════════════════════════════════════════════
+# Instagram pipeline → ~/obsidian/Research/<category>/
+# ════════════════════════════════════════════════════════════════════
+
+async def _process_instagram(update, context, url, status_msg, with_shots=True):
+    """Instagram reel/post → transcript or vision extraction → categorize → Research/<category>/ note."""
+    PROCESSING_STATUS["active"] = True
+    start_job(url)
+    media = None
+    frames = []
+
+    try:
+        await update_status(status_msg, "📥 Fetching Instagram post...")
+        media = await asyncio.to_thread(fetch_instagram, url, DOWNLOADS_PATH, COOKIES_FILE)
+        caption = (media["caption"] or "").strip()
+        title = (media["title"] or "").strip()
+        video = media["video"]
+        images = media["images"]
+
+        selected = []
+        if video:
+            try:
+                await update_status(status_msg, "🎙 Transcribing audio...")
+                transcript = await transcribe_audio(video)
+            except Exception as e:
+                logger.error(f"Instagram transcription failed: {e}")
+                transcript = f"[Transcription failed: {e}]"
+
+            if with_shots:
+                try:
+                    await update_status(status_msg, "🖼 Extracting frames...")
+                    frames = await extract_frames(video, FRAMES_PATH)
+                    selected = await select_key_frames(frames, max_select=3)
+                except Exception as e:
+                    logger.warning(f"Instagram frame extraction failed: {e}")
+                    selected = []
+
+            content = f"Caption:\n{caption}\n\nTranscript:\n{transcript}".strip()
+        else:
+            await update_status(status_msg, f"🖼 Reading {len(images)} image(s) with vision...")
+            texts = []
+            for img_path in images:
+                try:
+                    texts.append(await describe_image(img_path))
+                except Exception as e:
+                    logger.warning(f"Vision describe failed for {img_path}: {e}")
+            content = f"Caption:\n{caption}\n\nImage content:\n" + "\n\n".join(texts)
+            selected = images if with_shots else []
+
+        if not content.strip():
+            content = "[No caption, transcript, or image text could be extracted.]"
+
+        await update_status(status_msg, "📝 Summarizing...")
+        summary = await summarize_text(content)
+
+        if is_generic_title(title):
+            generated = await generate_title(summary)
+            if generated and len(generated) > 5:
+                title = generated
+        if not title:
+            title = "Instagram Post"
+
+        await update_status(status_msg, "🔖 Extracting tags...")
+        hashtags = await extract_tags(title, summary)
+
+        await update_status(status_msg, "🏷 Categorizing...")
+        category = await classify_category(title, summary)
+
+        await update_status(status_msg, f"💾 Saving to Research/{category}/...")
+        file_saved_path = save_as_html(
+            title, summary, url,
+            os.path.join(RESEARCH_PATH, category),
+            hashtags, frame_paths=selected,
+        )
+
+        display_path = file_saved_path.replace("/app/obsidian/", "/home/pbr/obsidian/")
+        CURRENT_JOB["saved_path"] = display_path
+        await status_msg.reply_text(
+            f"✅ ScribeBot Done!\n\n"
+            f"Title: {title}\n"
+            f"Category: {category}\n"
+            f"Screenshots: {len(selected)}\n"
+            f"Saved to: {display_path}\n\n"
+            f"{summary[:1500]}...",
+            parse_mode=None,
+        )
+
+    except Exception as e:
+        logger.error(f"ScribeBot error processing Instagram {url}: {e}")
+        h = _url_hash(url)
+        context.bot_data[h] = {"url": url, "is_media": True, "is_ig": True}
+        retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
+
+    finally:
+        if media:
+            _cleanup_media(media.get("video"), None, frames + list(media.get("images") or []))
+        PROCESSING_STATUS["active"] = False
+        reset_job()  # clear current job tracking
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
+
+
+# ════════════════════════════════════════════════════════════════════
 # Webpage / Reddit scraping pipeline
 # ════════════════════════════════════════════════════════════════════
 
@@ -464,6 +594,10 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ext = os.path.splitext(message.document.file_name or "")[1] or ""
         file_name = f"uploaded_doc_{message.message_id}{ext}"
         file_obj = message.document
+    elif message.photo:
+        # Telegram sends photo array (largest = best quality)
+        file_obj = message.photo[-1]
+        file_name = f"uploaded_photo_{message.message_id}.jpg"
     else:
         await message.reply_text("I can only handle video, audio, voice, and document files.")
         return
@@ -496,12 +630,22 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "local_path": local_path,
         "file_name": file_name,
         "is_video": is_video,
+        "is_photo": message.photo is not None,
+        "is_pdf": file_name.lower().endswith(".pdf"),
     }
 
-    buttons = [
-        [InlineKeyboardButton("🎙️ Transcribe + Summarize", callback_data=f"upload_summary_{h}")],
-        [InlineKeyboardButton("📝 Transcript Only", callback_data=f"upload_raw_{h}")],
-    ]
+    # Detect PDF for OCR option
+    is_pdf = file_name.lower().endswith(".pdf")
+    if is_pdf:
+        buttons = [
+            [InlineKeyboardButton("🔍 OCR this PDF", callback_data=f"upload_ocr_{h}")],
+            [InlineKeyboardButton("📝 Transcript Only", callback_data=f"upload_raw_{h}")],
+        ]
+    else:
+        buttons = [
+            [InlineKeyboardButton("🎙️ Transcribe + Summarize", callback_data=f"upload_summary_{h}")],
+            [InlineKeyboardButton("📝 Transcript Only", callback_data=f"upload_raw_{h}")],
+        ]
     # For video, also offer frame extraction in summary mode (handled automatically)
     keyboard = InlineKeyboardMarkup(buttons)
     await message.reply_text(
@@ -520,7 +664,7 @@ async def upload_mode_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     parts = data.split("_")
-    mode = parts[1]  # summary | raw
+    mode = parts[1]  # summary | raw | ocr
     h = "_".join(parts[2:])
     stored = context.bot_data.get(h)
     if not stored:
@@ -530,9 +674,16 @@ async def upload_mode_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     local_path = stored["local_path"]
     file_name = stored["file_name"]
     is_video = stored.get("is_video", False)
+    is_photo = stored.get("is_photo", False)
+    is_pdf = stored.get("is_pdf", False)
 
     await query.edit_message_text(f"⏳ Processing {file_name}...")
     status_msg = query.message
+
+    if mode == "ocr":
+        await _process_ocr(status_msg, local_path, file_name, is_pdf)
+        return
+
     job = JobSpec(
         source_type="upload",
         chat_id=query.message.chat_id,
@@ -817,6 +968,96 @@ async def _process_chunked_media(status_msg, media_path, source_name, is_video=F
         await asyncio.sleep(COOLDOWN_SECONDS)
 
 
+# ════════════════════════════════════════════════════════════════════
+# OCR pipeline (images & PDFs)
+# ════════════════════════════════════════════════════════════════════
+
+async def _process_ocr(status_msg, file_path, file_name, is_pdf=False):
+    """OCR an image or PDF and return the extracted text."""
+    PROCESSING_STATUS["active"] = True
+    start_job(file_name)
+
+    try:
+        await update_status(status_msg, "🔍 Running OCR via Ollama vision...")
+        if is_pdf:
+            text = await ocr_pdf(file_path)
+        else:
+            text = await ocr_image(file_path)
+
+        # Truncate long output for Telegram
+        MAX_REPLY = 4000
+        if len(text) > MAX_REPLY:
+            # Save full text to inbox for reference
+            basename = os.path.splitext(file_name)[0]
+            txt_path = os.path.join(INBOX_PATH, f"{basename}_ocr.txt")
+            with open(txt_path, "w") as f:
+                f.write(text)
+            display_path = txt_path
+            response = (
+                f"✅ OCR complete — {len(text)} chars\n\n"
+                f"{text[:MAX_REPLY]}...\n\n"
+                f"📄 Full text saved to: {display_path}"
+            )
+        else:
+            response = f"✅ OCR Result:\n\n{text}"
+
+        await status_msg.reply_text(response, parse_mode=None)
+
+    except Exception as e:
+        logger.error(f"OCR failed for {file_name}: {e}")
+        error_msg = f"❌ OCR error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None)
+
+    finally:
+        PROCESSING_STATUS["active"] = False
+        reset_job()
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        await asyncio.sleep(COOLDOWN_SECONDS)
+
+
+# ════════════════════════════════════════════════════════════════════
+# Photo handler
+# ════════════════════════════════════════════════════════════════════
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle photos — download and offer OCR."""
+    message = update.message
+    file_obj = message.photo[-1]
+    file_name = f"photo_{message.message_id}.jpg"
+
+    TG_FILE_LIMIT_MB = 20
+    if file_obj.file_size and file_obj.file_size > TG_FILE_LIMIT_MB * 1024 * 1024:
+        await message.reply_text(
+            f"❌ Photo too big ({file_obj.file_size / 1024 / 1024:.1f} MB). "
+            f"Telegram Bot API limits to {TG_FILE_LIMIT_MB} MB."
+        )
+        return
+
+    local_path = os.path.join(DOWNLOADS_PATH, file_name)
+    status_msg = await message.reply_text("📥 Downloading photo...")
+    try:
+        tg_file = await file_obj.get_file()
+        await tg_file.download_to_drive(local_path)
+    except Exception as e:
+        logger.error(f"Photo download failed: {e}")
+        await status_msg.edit_text(f"❌ Download failed: {str(e)[:200]}")
+        return
+
+    h = hashlib.sha256(f"photo_{message.message_id}_{time.time()}".encode()).hexdigest()[:16]
+    context.bot_data[h] = {
+        "local_path": local_path,
+        "file_name": file_name,
+        "is_photo": True,
+        "is_pdf": False,
+    }
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 OCR this photo", callback_data=f"upload_ocr_{h}")],
+    ])
+    await message.reply_text("✅ Photo downloaded! Choose:", reply_markup=keyboard)
+
+
 # Thin wrappers for backward compat / direct callers
 async def process_video(update, context, url, status_msg, is_retry=False, mode="full"):
     """Public API: acquires lock then delegates to _process_video"""
@@ -845,11 +1086,15 @@ async def _run_job(app, job):
     st = job.status_msg
     try:
         if job.source_type == "url_media":
-            class DummyUpdate:
-                pass
-            du = DummyUpdate()
-            du.callback_query = None
-            await _process_video(du, app, job.url, st, mode=job.mode or "full")
+            if is_instagram_url(job.url or ""):
+                with_shots = (job.mode or "") not in ("igaudio", "audio")
+                await _process_instagram(None, app, job.url, st, with_shots=with_shots)
+            else:
+                class DummyUpdate:
+                    pass
+                du = DummyUpdate()
+                du.callback_query = None
+                await _process_video(du, app, job.url, st, mode=job.mode or "full")
         elif job.source_type == "webpage":
             await _process_webpage(None, app, job.url, st)
         elif job.source_type in ("upload", "scan"):
@@ -891,7 +1136,9 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = stored["url"]
     is_media = stored.get("is_media", True)
     status_msg = await query.message.reply_text("🔄 Retrying with ScribeBot...")
-    if is_media:
+    if is_instagram_url(url):
+        await _process_instagram(query, context, url, status_msg, with_shots=True)
+    elif is_media:
         await _process_video(query, context, url, status_msg, is_retry=True, mode="full")
     else:
         await _process_webpage(query, context, url, status_msg)
@@ -920,8 +1167,13 @@ async def scan_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         label = f[:40] + "..." if len(f) > 40 else f
         h = hashlib.sha256(f.encode()).hexdigest()[:16]
         context.bot_data[f"inbox_{h}"] = {"path": fp, "name": f}
-        buttons.append([InlineKeyboardButton(f"🎙️ {label} ({size_str})", callback_data=f"inbox_summary_{h}")])
-        buttons.append([InlineKeyboardButton(f"📝 {label} — transcript only", callback_data=f"inbox_raw_{h}")])
+        is_pdf = f.lower().endswith(".pdf")
+        if is_pdf:
+            buttons.append([InlineKeyboardButton(f"🔍 {label} — OCR ({size_str})", callback_data=f"inbox_ocr_{h}")])
+            buttons.append([InlineKeyboardButton(f"📝 {label} — transcript only", callback_data=f"inbox_raw_{h}")])
+        else:
+            buttons.append([InlineKeyboardButton(f"🎙️ {label} ({size_str})", callback_data=f"inbox_summary_{h}")])
+            buttons.append([InlineKeyboardButton(f"📝 {label} — transcript only", callback_data=f"inbox_raw_{h}")])
 
     await update.message.reply_text(
         f"📂 Found {len(files)} file(s) in inbox:\n\nPick one to process:",
@@ -939,7 +1191,7 @@ async def inbox_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     parts = data.split("_")
-    mode = parts[1]  # summary | raw
+    mode = parts[1]  # summary | raw | ocr
     h = "_".join(parts[2:])
     stored = context.bot_data.get(f"inbox_{h}")
     if not stored:
@@ -949,9 +1201,15 @@ async def inbox_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     file_path = stored["path"]
     file_name = stored["name"]
     is_video = file_name.lower().endswith((".mp4", ".mkv", ".avi", ".mov", ".webm"))
+    is_pdf = file_name.lower().endswith(".pdf")
 
     await query.edit_message_text(f"⏳ Processing {file_name}...")
     status_msg = query.message
+
+    if mode == "ocr":
+        await _process_ocr(status_msg, file_path, file_name, is_pdf)
+        return
+
     job = JobSpec(
         source_type="scan",
         chat_id=query.message.chat_id,
@@ -1030,19 +1288,437 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def switch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # No-op now — backend is locked to Ollama. Kept for backward compat.
-    await update.message.reply_text("🔄 Backend is locked to Ollama (faster-whisper + Gemini 3 Flash via Ollama). No switching available.")
+    """Show current provider (Ollama only — no DeepSeek)."""
+    current = get_provider()
+    await update.message.reply_text(
+        f"🧠 Running on Ollama / {current}\n"
+        "All processing is local. No API keys needed."
+    )
 
 
 # ════════════════════════════════════════════════════════════════════
-# Entry point
+# /convert — YouTube → MP3 download
 # ════════════════════════════════════════════════════════════════════
+
+MP3_OUTPUT_PATH = os.getenv("MP3_OUTPUT_PATH", "/app/downloads/mp3")
+
+async def convert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Convert a YouTube URL to MP3 and send the file back."""
+    args = context.args
+    if not args:
+        await update.message.reply_text(
+            "Usage: /convert <youtube-url>\n\n"
+            "Downloads the audio from a YouTube video and sends it back as an MP3 file."
+        )
+        return
+
+    url = args[0]
+    if not url.startswith("http"):
+        await update.message.reply_text("❌ Please send a valid URL.")
+        return
+
+    status_msg = await update.message.reply_text("🎵 Downloading and converting to MP3...")
+
+    try:
+        mp3_path, title = download_mp3(url, MP3_OUTPUT_PATH, COOKIES_FILE)
+        file_size = os.path.getsize(mp3_path)
+        size_str = f"{file_size / 1024 / 1024:.1f} MB" if file_size > 1024 * 1024 else f"{file_size / 1024:.1f} KB"
+
+        await status_msg.edit_text(f"✅ Converted: {title} ({size_str})\n📤 Uploading...")
+
+        # Send the MP3 file back to the chat
+        with open(mp3_path, "rb") as f:
+            await update.message.reply_audio(
+                audio=f,
+                title=title,
+                performer="ScribeBot / yt-dlp",
+                parse_mode=None,
+            )
+
+        # Cleanup the file after sending
+        os.remove(mp3_path)
+        logger.info(f"Converted and sent MP3: {title} ({size_str}) — cleaned up")
+
+    except Exception as e:
+        logger.error(f"/convert failed for {url}: {e}")
+        await status_msg.edit_text(f"❌ Conversion failed: {str(e)[:200]}")
+
+
+# ════════════════════════════════════════════════════════════════════
+# /help — List all commands
+# ════════════════════════════════════════════════════════════════════
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show all available commands."""
+    msg = (
+        "**📋 ScribeBot Commands**\n\n"
+        "**Media Processing**\n"
+        "• Send any **URL** — YouTube, TikTok, IG, Reddit, news article\n"
+        "• Send **video/audio/voice** files directly\n"
+        "• Send **photos** for OCR\n\n"
+        "**Slash Commands**\n"
+        "`/start` — Welcome message & backend info\n"
+        "`/scan` — Scan inbox for unprocessed files\n"
+        "`/status` — Check current job status\n"
+        "`/stop` — Cancel current/queued jobs\n"
+        "`/models` — Show active AI backend\n"
+        "`/switch` — Toggle AI backend\n"
+        "`/convert <url>` — Download YouTube as MP3\n\n"
+        "**Panorama Stitch**\n"
+        "`/pano [DSCxxxxx]` — Start pano stitch from Taildrop JPGs\n"
+        "`/pstatus` — Show live pano progress (includes job ID)\n"
+        "`/delete` — Delete Taildrop JPGs used for last pano\n\n"
+        "**Tips**\n"
+        "• `/pano` auto-polls progress — no need to type `/pstatus` repeatedly\n"
+        "• `/delete` only removes JPGs from the last `/pano` run\n"
+        "• Max 20 files per pano stitch"
+    )
+    await update.message.reply_text(msg, parse_mode=None)
+
+
+# ════════════════════════════════════════════════════════════════════
+# /pano — Panorama stitch from Taildrop
+# ════════════════════════════════════════════════════════════════════
+
+PHOTO_TOOLS_API = "http://172.17.0.1:8765"
+TAILDROP_DIR = "/home/pbr/documents/taildrop"
+
+# Track the last pano JPGs and job ID — so /delete and /pstatus know what to reference
+LAST_PANO_FILES: list[str] | None = None
+LAST_PANO_JOB_ID: str | None = None
+
+async def pano_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Trigger a panorama stitch from the latest Taildrop JPG.
+
+    Usage: /pano [DSC06593]
+    If no filename provided, scans Taildrop for the latest JPG.
+    """
+    args = context.args
+    filename = args[0] if args else ""
+
+    status_msg = await update.message.reply_text("🔍 Scanning Taildrop for panorama...")
+
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=10) as client:
+            payload = {"filename": filename}
+            resp = await client.post(f"{PHOTO_TOOLS_API}/api/pano", json=payload)
+
+        if resp.status_code != 200:
+            error = resp.json().get("detail", resp.text)
+            await status_msg.edit_text(f"❌ Pano API error: {error[:200]}")
+            return
+
+        data = resp.json()
+        files_list = data.get("source_files", [])
+        file_count = data.get("arw_files", 0)
+        dsc_nums = data.get("dsc_numbers", [])
+        job_id = data.get("job_id", "")
+
+        # Track ALL JPGs and job ID for this pano
+        global LAST_PANO_FILES, LAST_PANO_JOB_ID
+        import glob
+        all_jpgs = sorted(glob.glob(os.path.join(TAILDROP_DIR, "*.jpg")), key=os.path.getmtime)
+        LAST_PANO_FILES = [os.path.basename(f) for f in all_jpgs]
+        LAST_PANO_JOB_ID = job_id
+
+        dsc_str = ", ".join(f"DSC{n:05d}" for n in dsc_nums[:10])
+        if len(dsc_nums) > 10:
+            dsc_str += f" … and {len(dsc_nums) - 10} more"
+
+        msg = (
+            f"✅ Pano stitch started!\n\n"
+            f"📸 {file_count} files: {dsc_str}\n"
+            f"📋 Files:\n" + "\n".join(f"  • {f}" for f in files_list[:10])
+        )
+        if len(files_list) > 10:
+            msg += f"\n  ... and {len(files_list) - 10} more"
+
+        await status_msg.edit_text(msg, parse_mode=None)
+
+        # ── Auto-poll progress in background ──────────────────────
+        async def poll_progress(msg_obj, jid):
+            """Poll job status every 5s and update the message until done."""
+            import httpx
+            for _ in range(120):  # max 10 min polling
+                await asyncio.sleep(5)
+                try:
+                    async with httpx.AsyncClient(timeout=10) as c:
+                        r = await c.get(f"{PHOTO_TOOLS_API}/api/jobs/{jid}")
+                    if r.status_code != 200:
+                        continue
+                    job = r.json()
+                    st = job.get("status", "unknown")
+                    pct = job.get("progress", 0)
+                    log = job.get("log", [])
+                    last_line = log[-1] if log else ""
+
+                    bar = _progress_bar(pct)
+                    poll_msg = f"📸 **Pano progress** `{jid}`\n\n{bar}\n\n**Status:** {st}"
+                    if last_line:
+                        poll_msg += f"\n**Last:** `{last_line[:100]}`"
+
+                    if st == "done":
+                        tiff = job.get("output_tiff", "")
+                        preview = job.get("preview_jpg", "")
+                        if tiff:
+                            poll_msg += f"\n✅ **Complete!**\n`{tiff}`"
+                        await msg_obj.edit_text(poll_msg, parse_mode=None)
+                        # Send the preview image as a photo
+                        if preview and os.path.exists(preview):
+                            try:
+                                with open(preview, "rb") as f:
+                                    await msg_obj.reply_photo(
+                                        photo=f,
+                                        caption=f"📸 **Pano `{jid}` complete**\n\n`{tiff}`" if tiff else f"📸 **Pano `{jid}` complete**",
+                                        parse_mode=None,
+                                    )
+                            except Exception as e:
+                                logger.warning(f"Failed to send preview for {jid}: {e}")
+                        return
+                    elif st in ("failed", "cancelled"):
+                        poll_msg += f"\n❌ **{st.capitalize()}**"
+                        await msg_obj.edit_text(poll_msg, parse_mode=None)
+                        return
+
+                    await msg_obj.edit_text(poll_msg, parse_mode=None)
+                except Exception:
+                    pass  # keep polling — transient errors happen
+
+        asyncio.create_task(poll_progress(status_msg, job_id))
+
+    except httpx.ConnectError:
+        await status_msg.edit_text("❌ Cannot reach photo-tools API. Is the server running?")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Error: {str(e)[:200]}")
+
+
+# /delete — Delete the last Taildrop JPG used for pano
+# ════════════════════════════════════════════════════════════════════
+
+async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Delete ALL Taildrop JPGs that were used for the last pano stitch."""
+    global LAST_PANO_FILES
+
+    if not LAST_PANO_FILES:
+        await update.message.reply_text("ℹ️ No pano JPGs to delete. Run /pano first.")
+        return
+
+    deleted = []
+    not_found = []
+    for fname in LAST_PANO_FILES:
+        jpg_path = os.path.join(TAILDROP_DIR, fname)
+        if os.path.exists(jpg_path):
+            try:
+                os.remove(jpg_path)
+                deleted.append(fname)
+            except Exception as e:
+                not_found.append(f"{fname} ({e})")
+        else:
+            not_found.append(fname)
+
+    parts = []
+    if deleted:
+        parts.append(f"✅ Deleted {len(deleted)} JPG(s) from Taildrop.")
+    if not_found:
+        parts.append(f"⚠️ {len(not_found)} already gone.")
+
+    await update.message.reply_text("\n".join(parts) if parts else "ℹ️ Nothing to delete.")
+    logger.info(f"/delete: removed {deleted}, already missing {not_found}")
+    LAST_PANO_FILES = None
+
+
+# /pstatus — Check pano progress
+# ════════════════════════════════════════════════════════════════════
+
+async def pstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show progress of the last pano stitch."""
+    global LAST_PANO_JOB_ID
+
+    if not LAST_PANO_JOB_ID:
+        await update.message.reply_text("ℹ️ No pano job to check. Run /pano first.")
+        return
+
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=10) as client:
+            resp = await client.get(f"{PHOTO_TOOLS_API}/api/jobs/{LAST_PANO_JOB_ID}")
+
+        if resp.status_code != 200:
+            await update.message.reply_text(f"❌ Could not fetch job status (HTTP {resp.status_code})")
+            return
+
+        job = resp.json()
+        status = job.get("status", "unknown")
+        pct = job.get("progress", 0)
+        log = job.get("log", [])
+        last_line = log[-1] if log else ""
+
+        bar = _progress_bar(pct)
+
+        msg = f"📸 **Pano progress** `{LAST_PANO_JOB_ID}`\n\n{bar}\n\n**Status:** {status}"
+        if last_line:
+            msg += f"\n**Last:** `{last_line[:100]}`"
+
+        if status == "done":
+            tiff = job.get("output_tiff", "")
+            if tiff:
+                msg += f"\n✅ **Complete!**\n`{tiff}`"
+            # Send preview as a photo
+            preview = job.get("preview_jpg", "")
+            if preview and os.path.exists(preview):
+                try:
+                    with open(preview, "rb") as f:
+                        await update.message.reply_photo(
+                            photo=f,
+                            caption=f"📸 **Pano `{LAST_PANO_JOB_ID}` complete**\n\n`{tiff}`" if tiff else f"📸 **Pano `{LAST_PANO_JOB_ID}` complete**",
+                            parse_mode=None,
+                        )
+                except Exception as e:
+                    logger.warning(f"Failed to send preview for {LAST_PANO_JOB_ID}: {e}")
+        elif status == "failed":
+            msg += f"\n❌ **Failed**"
+
+        await update.message.reply_text(msg, parse_mode=None)
+
+    except httpx.ConnectError:
+        await update.message.reply_text("❌ Cannot reach photo-tools API. Is the server running?")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Error: {str(e)[:200]}")
+
+
+API_PORT = int(os.getenv("API_PORT", "8920"))
+
+
+# ── HTTP API handlers ────────────────────────────────────────────────
+
+async def api_health(request: web.Request) -> web.Response:
+    """GET /health — alive check."""
+    return web.json_response({"status": "ok", "service": "scribe-bot"})
+
+
+async def api_process(request: web.Request) -> web.Response:
+    """POST /process — enqueue a media URL or webpage for processing.
+
+    Body (JSON):
+      {"url": "...", "mode": "full|audio|raw|scrape", "source_type": "url_media|webpage"}
+        - mode defaults to "full"
+        - source_type defaults to "url_media" (auto-detected if ends with scrape)
+    Returns: {"job_id": "...", "position": N, "status": "queued"}
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON body"}, status=400)
+
+    url = data.get("url")
+    if not url:
+        return web.json_response({"error": "url is required"}, status=400)
+
+    mode = data.get("mode", "full")
+    source_type = data.get("source_type")
+
+    # Auto-detect source type if not specified
+    if not source_type:
+        source_type = "webpage" if mode == "scrape" else "url_media"
+    elif source_type not in ("url_media", "webpage"):
+        return web.json_response({"error": "source_type must be url_media or webpage"}, status=400)
+
+    # We don't have a real chat/status_msg for API — use a dummy
+    class DummyStatusMsg:
+        chat_id = 0
+        async def reply_text(self, text, **kwargs):
+            logger.info(f"[API reply] {text[:100]}")
+        async def edit_text(self, text, **kwargs):
+            pass
+
+    status_msg = DummyStatusMsg()
+
+    job = JobSpec(
+        source_type=source_type,
+        chat_id=0,
+        url=url,
+        mode=mode if source_type == "url_media" else None,
+        status_msg=status_msg,  # type: ignore
+    )
+    pos = job_queue.enqueue(job)
+
+    return web.json_response({
+        "job_id": job.job_id,
+        "position": pos,
+        "status": "queued",
+    })
+
+
+async def api_status(request: web.Request) -> web.Response:
+    """GET /status/{job_id} — check job status."""
+    job_id = request.match_info.get("job_id", "")
+    summary = job_queue.get_all_jobs_summary()
+
+    # Check active
+    active = job_queue.get_active()
+    if active and active.job_id == job_id:
+        resp = {
+            "job_id": job_id,
+            "status": "processing",
+            "step": CURRENT_JOB.get("step", "unknown"),
+        }
+        if CURRENT_JOB.get("total_chunks"):
+            resp["chunk"] = CURRENT_JOB.get("chunk", 0)
+            resp["total_chunks"] = CURRENT_JOB["total_chunks"]
+        if CURRENT_JOB.get("saved_path"):
+            resp["saved_path"] = CURRENT_JOB["saved_path"].replace("/app/obsidian/", "/home/pbr/obsidian/")
+            resp["status"] = "done"
+        return web.json_response(resp)
+
+    # Check queued
+    for qj in job_queue.get_queued():
+        if qj.job_id == job_id:
+            return web.json_response({
+                "job_id": job_id,
+                "status": "queued",
+            })
+
+    return web.json_response({"job_id": job_id, "status": "not_found"}, status=404)
+
+
+async def api_convert(request: web.Request) -> web.Response:
+    """POST /convert — download YouTube video as MP3 and return the file path.
+
+    Body (JSON):
+      {"url": "https://youtube.com/watch?v=..."}
+
+    Returns: {"title": "...", "mp3_path": "...", "size_bytes": N, "status": "ok"}
+    The MP3 is saved to MP3_OUTPUT_PATH and NOT cleaned up automatically.
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON body"}, status=400)
+
+    url = data.get("url")
+    if not url:
+        return web.json_response({"error": "url is required"}, status=400)
+
+    try:
+        mp3_path, title = download_mp3(url, MP3_OUTPUT_PATH, COOKIES_FILE)
+        file_size = os.path.getsize(mp3_path)
+        logger.info(f"API /convert: {title} → {mp3_path} ({file_size} bytes)")
+        return web.json_response({
+            "status": "ok",
+            "title": title,
+            "mp3_path": mp3_path,
+            "size_bytes": file_size,
+        })
+    except Exception as e:
+        logger.error(f"API /convert failed: {e}")
+        return web.json_response({"error": str(e)[:200]}, status=500)
+
+
+# ── Modified entry point ─────────────────────────────────────────────
 
 if __name__ == "__main__":
-    async def _post_init(app):
-        asyncio.create_task(worker_loop(app))
-
-    application = ApplicationBuilder().token(TG_TOKEN).post_init(_post_init).build()
+    application = ApplicationBuilder().token(TG_TOKEN).build()
 
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("scan", scan_command))
@@ -1050,11 +1726,47 @@ if __name__ == "__main__":
     application.add_handler(CommandHandler("models", models_command))
     application.add_handler(CommandHandler("stop", stop_command))
     application.add_handler(CommandHandler("switch", switch_command))
+    application.add_handler(CommandHandler("convert", convert_command))
+    application.add_handler(CommandHandler("pano", pano_command))
+    application.add_handler(CommandHandler("delete", delete_command))
+    application.add_handler(CommandHandler("pstatus", pstatus_command))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CallbackQueryHandler(mode_callback, pattern="^mode_"))
     application.add_handler(CallbackQueryHandler(retry_callback, pattern="^retry_"))
     application.add_handler(CallbackQueryHandler(upload_mode_callback, pattern="^upload_"))
     application.add_handler(CallbackQueryHandler(inbox_callback, pattern="^inbox_"))
     application.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), handle_message))
     application.add_handler(MessageHandler(filters.VIDEO | filters.AUDIO | filters.VOICE | filters.Document.ALL, handle_upload))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_photo))
 
-    application.run_polling()
+    async def run_both():
+        # Start aiohttp API server
+        web_app = web.Application()
+        web_app.router.add_get("/health", api_health)
+        web_app.router.add_post("/process", api_process)
+        web_app.router.add_get("/status/{job_id}", api_status)
+        web_app.router.add_post("/convert", api_convert)
+
+        runner = web.AppRunner(web_app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", API_PORT)
+        await site.start()
+        logger.info(f"HTTP API listening on 0.0.0.0:{API_PORT}")
+
+        # Start Telegram bot with polling
+        await application.initialize()
+        await application.start()
+        await application.updater.start_polling()
+        logger.info("Telegram bot started (polling)")
+
+        # Start background job worker
+        asyncio.create_task(worker_loop(application))
+        logger.info("Worker loop started")
+
+        # Run forever
+        await asyncio.Event().wait()
+
+    try:
+        asyncio.run(run_both())
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")

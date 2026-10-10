@@ -3,12 +3,26 @@ import requests
 import json
 import base64
 import logging
+import os
 import re
 
 logger = logging.getLogger(__name__)
 
 OLLAMA_HOST = "http://172.17.0.1:11434"
-MODEL_NAME = "gemini-3-flash-preview:cloud"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+MODEL_NAME = "gemma4:31b-cloud"
+
+
+def _env_chain(name: str, default: str) -> list:
+    return [m.strip() for m in os.getenv(name, default).split(",") if m.strip()]
+
+
+MODEL_CHAIN = _env_chain("LLM_MODEL_CHAIN", "gemma4:31b-cloud,gpt-oss:20b-cloud")
+VISION_MODEL_CHAIN = _env_chain("VISION_MODEL_CHAIN", "gemma4:31b-cloud")
+OPENROUTER_MODEL_CHAIN = _env_chain(
+    "OPENROUTER_MODEL_CHAIN",
+    "google/gemma-4-31b-it:free,google/gemma-4-26b-a4b-it:free",
+)
 
 CHARS_PER_TOKEN = 3
 CHUNK_MAX_TOKENS = 64_000
@@ -63,13 +77,78 @@ def _batch_text(text: str, max_tokens: int) -> list:
     return batches
 
 
-def _call_generate_sync(payload: dict, timeout: int = 120) -> str:
-    """Blocking call to Ollama /api/generate."""
-    url = f"{OLLAMA_HOST}/api/generate"
-    resp = requests.post(url, json=payload, timeout=timeout, stream=False)
+def _ollama_generate_sync(model: str, payload: dict, timeout: int) -> str:
+    body = dict(payload)
+    body["model"] = model
+    resp = requests.post(f"{OLLAMA_HOST}/api/generate", json=body, timeout=timeout, stream=False)
     resp.raise_for_status()
-    data = resp.json()
-    return data.get("response", "").strip()
+    text = resp.json().get("response", "").strip()
+    if not text:
+        raise RuntimeError(f"empty response from {model}")
+    return text
+
+
+def _openrouter_generate_sync(payload: dict, timeout: int) -> str:
+    key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("OPENROUTER_API_KEY not set")
+
+    content = [{"type": "text", "text": payload.get("prompt", "")}]
+    for img_b64 in payload.get("images") or []:
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{img_b64}"},
+        })
+
+    last_err = None
+    for model in OPENROUTER_MODEL_CHAIN:
+        try:
+            resp = requests.post(
+                OPENROUTER_URL,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 4096,
+                    "temperature": 0.3,
+                },
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data.get("error"):
+                raise RuntimeError(str(data["error"]))
+            text = (data["choices"][0]["message"]["content"] or "").strip()
+            if not text:
+                raise RuntimeError(f"empty response from {model}")
+            return text
+        except Exception as e:  # includes OpenRouter 429 upstream rate limits
+            last_err = e
+            logger.warning(f"OpenRouter {model} failed: {e}")
+    raise RuntimeError(f"OpenRouter fallback failed: {last_err}")
+
+
+CATEGORIES = ["fitness", "ai", "recipe", "dining", "tech", "misc"]
+CATEGORY_FALLBACK = "misc"
+
+
+def _call_generate_sync(payload: dict, timeout: int = 120) -> str:
+    """Try each Ollama model in the chain, then OpenRouter. Raises if all fail."""
+    images = payload.get("images") or []
+    chain = VISION_MODEL_CHAIN if images else MODEL_CHAIN
+    last_err = None
+    for model in chain:
+        try:
+            return _ollama_generate_sync(model, payload, timeout)
+        except Exception as e:
+            last_err = e
+            logger.warning(f"Ollama {model} failed: {e}")
+    if os.getenv("OPENROUTER_API_KEY", "").strip():
+        try:
+            return _openrouter_generate_sync(payload, timeout)
+        except Exception as e:
+            last_err = e
+    raise RuntimeError(f"all LLM providers failed: {last_err}")
 
 
 async def _call_generate(payload: dict, timeout: int = 120) -> str:
@@ -77,7 +156,7 @@ async def _call_generate(payload: dict, timeout: int = 120) -> str:
     return await asyncio.to_thread(_call_generate_sync, payload, timeout)
 
 
-async def _summarize_text(text: str, instructions: str, frame_paths=None, timeout: int = 120) -> str:
+async def _summarize_text(text: str, instructions: str, frame_paths=None, timeout: int = 180) -> str:
     """Base summarization call with optional vision frames."""
     payload = {
         "model": MODEL_NAME,
@@ -418,3 +497,43 @@ async def consolidate_summaries(chunk_summaries: list, source_name: str) -> dict
         "title": final_title,
         "tags": " ".join(tags),
     }
+
+
+async def describe_image(image_path: str) -> str:
+    """Vision-describe one image and extract visible text (Instagram photo/carousel posts)."""
+    with open(image_path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    prompt = (
+        "Describe this Instagram image and extract ALL visible text verbatim "
+        "(captions, on-screen text, labels, ingredients, product names, UI). "
+        "Be concise but complete. Output plain text only, no markdown."
+    )
+    return await _call_generate(
+        {"model": MODEL_NAME, "prompt": prompt, "images": [b64], "stream": False},
+        timeout=180,
+    )
+
+
+async def classify_category(title: str, content: str) -> str:
+    """Classify content into exactly one top-level category. Returns CATEGORY_FALLBACK on any failure."""
+    prompt = (
+        "Classify the following social-media content into exactly ONE category.\n"
+        "Categories:\n"
+        "- fitness: workouts, exercise, training, mobility, sports, health/nutrition advice\n"
+        "- ai: AI, LLMs, machine learning, agents, prompts, model releases\n"
+        "- recipe: cooking or baking instructions, ingredients, food preparation\n"
+        "- dining: restaurants, cafes, food venues, stall/food reviews, places to eat\n"
+        "- tech: gadgets, software, hardware, engineering, code, dev tools\n"
+        "- misc: anything else\n"
+        "Reply with ONLY the category word, lowercase, no punctuation.\n\n"
+        f"Title: {title}\n\nContent:\n{content[:6000]}"
+    )
+    try:
+        raw = await _call_generate(
+            {"model": MODEL_NAME, "prompt": prompt, "stream": False}, timeout=90
+        )
+    except Exception as e:
+        logger.warning(f"classify_category failed: {e}")
+        return CATEGORY_FALLBACK
+    word = re.sub(r"[^a-z]", "", raw.strip().lower().split()[0]) if raw.strip() else ""
+    return word if word in CATEGORIES else CATEGORY_FALLBACK

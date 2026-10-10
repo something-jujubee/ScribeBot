@@ -4,6 +4,8 @@ services:
     container_name: scribe-bot
     restart: always
     env_file: config.env
+    ports:
+      - "8920:8920"
     volumes:
       - .:/app
       - /home/pbr/obsidian:/app/obsidian

@@ -474,6 +474,11 @@ def is_media_url(url: str) -> bool:
     )
 
 
+def is_instagram_url(url: str) -> bool:
+    """True for instagram.com / instagr.am reel or post URLs."""
+    return any(d in urlparse(url).netloc.lower() for d in ("instagram.com", "instagr.am"))
+
+
 def scrape_url(url: str) -> ScrapedPage:
     """Route URL to the appropriate scraper."""
     if _is_reddit_url(url):

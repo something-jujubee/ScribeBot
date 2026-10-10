@@ -1,7 +1,13 @@
 import yt_dlp
 import os
 import glob
+import re
+import logging
+import requests
+import http.cookiejar
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 def download_audio(url, downloads_path, cookies_path):
     """
@@ -32,6 +38,45 @@ def download_audio(url, downloads_path, cookies_path):
             if m.endswith('.m4a'):
                 return m, title
         return matches[0], title
+
+
+def download_mp3(url, output_path, cookies_path):
+    """
+    Downloads audio from a YouTube URL and converts to MP3 via yt-dlp.
+    Returns (mp3_path, title).
+    """
+    Path(output_path).mkdir(parents=True, exist_ok=True)
+
+    ydl_opts = {
+        'format': 'bestaudio/best',
+        'outtmpl': f'{output_path}/%(title)s.%(ext)s',
+        'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
+        'quiet': True,
+        'no_warnings': True,
+        'postprocessors': [{
+            'key': 'FFmpegExtractAudio',
+            'preferredcodec': 'mp3',
+            'preferredquality': '192',
+        }],
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        title = info.get('title', 'unknown_video')
+        sanitized_title = ydl.prepare_filename(info).rsplit('/', 1)[-1].rsplit('.', 1)[0]
+
+        # yt-dlp post-processor replaces the extension with .mp3
+        mp3_path = os.path.join(output_path, f"{sanitized_title}.mp3")
+
+        if not os.path.exists(mp3_path):
+            # Fallback: glob for any .mp3
+            pattern = os.path.join(output_path, f"{sanitized_title}*.mp3")
+            matches = glob.glob(pattern)
+            if not matches:
+                raise FileNotFoundError(f"No MP3 file found for: {sanitized_title}")
+            mp3_path = matches[0]
+
+        return mp3_path, title
 
 
 def download_video_lowres(url, downloads_path, cookies_path):
@@ -66,3 +111,134 @@ def download_video_lowres(url, downloads_path, cookies_path):
                 if m.endswith(ext):
                     return m, title
         return matches[0], title
+
+
+def fetch_instagram(url, downloads_path, cookies_path):
+    """Download an Instagram reel or post (video, or carousel images).
+
+    Returns {"title": str, "caption": str, "uploader": str,
+             "video": path|None, "images": [path, ...]}
+    Raises on download failure (login required, deleted post, network).
+    """
+    Path(downloads_path).mkdir(parents=True, exist_ok=True)
+
+    ydl_opts = {
+        # ponytail: no separate audio pass; reels are short, one download serves
+        # both modes. Add an audio-only ydl_opts branch if download size matters.
+        'outtmpl': os.path.join(downloads_path, 'ig_%(id)s_%(autonumber)s.%(ext)s'),
+        'format': 'bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+        'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
+        'quiet': True,
+        'no_warnings': True,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+    except yt_dlp.utils.DownloadError as e:
+        # yt-dlp's Instagram extractor handles video only; photo/carousel posts
+        # have no video formats and land here. Fall back to the mobile media API.
+        logger.info(f"Instagram video extraction failed ({str(e)[:120]}); trying image fallback")
+        try:
+            return _fetch_instagram_images(url, downloads_path, cookies_path)
+        except Exception as img_err:
+            logger.warning(f"Instagram image fallback failed: {img_err}")
+            raise
+
+    entries = info.get('entries') or [info]
+    first = entries[0] if entries else {}
+
+    video_ext = ('.mp4', '.mkv', '.webm', '.mov', '.m4v')
+    image_ext = ('.jpg', '.jpeg', '.png', '.webp')
+
+    video = None
+    images = []
+    for entry in entries:
+        path = entry.get('_filename') or (
+            (entry.get('requested_downloads') or [{}])[0].get('filepath')
+        )
+        if not path or not os.path.exists(path):
+            continue
+        low = path.lower()
+        if low.endswith(video_ext) and video is None:
+            video = path
+        elif low.endswith(image_ext):
+            images.append(path)
+
+    if not video and not images:
+        return _fetch_instagram_images(url, downloads_path, cookies_path)
+
+    return {
+        "title": info.get('title') or first.get('title') or "Instagram Post",
+        "caption": info.get('description') or first.get('description') or "",
+        "uploader": info.get('uploader') or info.get('channel') or "",
+        "video": video,
+        "images": images,
+    }
+
+
+_IG_APP_ID = "936619743392459"
+_IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+_IG_UA = "Instagram 250.0.0.21.109 Android"
+
+
+def _ig_shortcode_to_pk(shortcode: str) -> int:
+    """Decode an Instagram shortcode into its numeric media pk."""
+    n = 0
+    for ch in shortcode:
+        n = n * 64 + _IG_ALPHABET.index(ch)
+    return n
+
+
+def _fetch_instagram_images(url, downloads_path, cookies_path):
+    """Fetch a photo/carousel post via the Instagram mobile media API.
+
+    yt-dlp cannot extract image-only posts; this path mirrors its return shape
+    with "video": None and one file per carousel slide.
+    """
+    match = re.search(r"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        raise ValueError(f"cannot parse Instagram shortcode from {url}")
+    pk = _ig_shortcode_to_pk(match.group(1))
+
+    session = requests.Session()
+    if os.path.exists(cookies_path):
+        jar = http.cookiejar.MozillaCookieJar(cookies_path)
+        jar.load(ignore_discard=True, ignore_expires=True)
+        session.cookies = jar
+    headers = {"User-Agent": _IG_UA, "x-ig-app-id": _IG_APP_ID}
+
+    resp = session.get(
+        f"https://i.instagram.com/api/v1/media/{pk}/info/", headers=headers, timeout=30
+    )
+    resp.raise_for_status()
+    items = resp.json().get("items") or []
+    if not items:
+        raise FileNotFoundError(f"Instagram returned no media for {url}")
+
+    item = items[0]
+    caption = ((item.get("caption") or {}).get("text") or "").strip()
+
+    media_items = item.get("carousel_media") or [item]
+    images = []
+    for i, media in enumerate(media_items, 1):
+        candidates = (media.get("image_versions2") or {}).get("candidates") or []
+        if not candidates:
+            continue
+        dest = os.path.join(downloads_path, f"ig_{pk}_{i:05d}.jpg")
+        img_resp = session.get(candidates[0]["url"], headers=headers, timeout=60)
+        img_resp.raise_for_status()
+        with open(dest, "wb") as f:
+            f.write(img_resp.content)
+        images.append(dest)
+
+    if not images:
+        raise FileNotFoundError(f"Instagram post {url} produced no images")
+
+    return {
+        "title": caption.split("\n")[0][:100] or f"Instagram Post {pk}",
+        "caption": caption,
+        "uploader": (item.get("user") or {}).get("username", ""),
+        "video": None,
+        "images": images,
+    }

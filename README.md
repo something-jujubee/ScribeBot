@@ -1,262 +1,255 @@
-# ScribeBot 🤖📝
+# ScribeBot 🎙️
 
-A private Telegram bot that **transcribes audio & video** using [faster-whisper](https://github.com/SYSTRAN/faster-whisper) and **summarizes** with Ollama, outputting rich, searchable HTML notes.
-
-Built for personal use on a low-power homeserver (Intel i5-8500T, 2 CPU cores, 2GB RAM cap).
-
----
-
-## Features
-
-| Feature | Description |
-|---------|-------------|
-| 🎙️ **Voice / Audio / Video Uploads** | Send files directly in Telegram. Auto-detects duration and chooses the right pipeline. |
-| 🔗 **URL Processing** | Paste YouTube links or direct audio/video URLs. |
-| 📁 **Server Inbox (`/scan`)** | Bypass Telegram's 20MB limit. Drop files in a host folder and process from chat. |
-| ✂️ **Auto-Chunking** | Files >5 minutes are split into 5-minute segments, transcribed & summarized individually, then consolidated into one final note. |
-| 🖼️ **Vision-Enhanced Summaries** | For chunked video, extracts frames from each segment to give the LLM visual context. |
-| ⏱️ **Job Visibility (`/status`, `/stop`)** | Check what's running or cancel a long job mid-flight. |
-| 🗑️ **Automatic Cleanup** | All temp files (downloads, chunks, frames) deleted immediately after use. |
-| 📝 **Rich HTML Notes** | Outputs clean, collapsible HTML notes saved to your Obsidian vault (or any folder). |
-
----
+Media transcriber, summarizer, and OCR bot. Runs 100% locally via Ollama + faster-whisper.
 
 ## Architecture
 
 ```
-User (Telegram)
-       │
-       ▼
-┌─────────────────┐    ┌─────────────────┐
-│  URL / Upload   │    │   /scan inbox   │
-│  (mode select)  │    │  (file select)  │
-└────────┬────────┘    └────────┬────────┘
-         │                      │
-         └──────────┬───────────┘
-                    ▼
-          ┌─────────────────┐
-          │    JobQueue     │  ◀──  FIFO async queue
-          │  (JobSpec obj)  │       (handles all sources)
-          └────────┬────────┘
-                   │
-                   ▼
-          ┌─────────────────┐
-          │   Worker Loop   │  ◀──  background asyncio task
-          │  sequential run │       (acquires PROCESSING_LOCK)
-          └────────┬────────┘
-                   │
-     ┌─────────────┼─────────────┐
-     │             │             │
-     ▼             ▼             ▼
-┌────────┐   ┌─────────┐   ┌───────────┐
-│_process│   │_process │   │_process   │
-│_video   │   │_uploaded│   │_webpage   │
-│         │   │_file    │   │           │
-└────┬────┘   └────┬────┘   └─────┬─────┘
-     │             │              │
-     │    ┌────────┴──────────────┤
-     │    │                       │
-     ▼    ▼                       ▼
-┌─────────────────┐    ┌─────────────────┐
-│faster-whisper   │    │   Segmenter     │
-│(transcription)  │    │ (ffmpeg chunk)  │
-└────────┬────────┘    └────────┬────────┘
-         │                      │
-         └──────────┬───────────┘
-                    ▼
-           ┌─────────────────┐
-           │     Ollama      │
-           │ (gemini-3-flash)│
-           └────────┬────────┘
-                    │
-                    ▼
-           ┌─────────────────┐
-           │   Obsidian      │
-           │  HTML Notes     │
-           └─────────────────┘
+Telegram ──→ ScribeBot ──→ faster-whisper (transcription)
+  (bot)    │                   ↓
+           │              Ollama (summarization / OCR)
+           │                   ↓
+           │         Obsidian vault (HTML notes)
+           │
+HTTP API ──┤ (port 8920)
+(profiles) │
 ```
 
-**Key change (v1.1):** All incoming requests now enqueue into `JobQueue` instead of blocking on `PROCESSING_LOCK`. A background `worker_loop` dequeues and runs jobs one-at-a-time. This means you can `/scan`, choose a file, `/scan` again, and drop a URL while the first job is still processing — they queue up and run sequentially.
+**Key stats:**
+- **Transcription:** faster-whisper (small model, CPU int8) — multilingual (EN/MS/CN)
+- **LLM:** Ollama (`ministral-3:14b-cloud`) — summary, tags, titles, vision
+- **OCR:** Same Ollama model via vision API
+- **Storage:** Self-contained HTML notes → Obsidian vault at `/home/pbr/obsidian/video scribe/`
 
 ---
 
-## Commands
+## Quick Start
+
+```bash
+# Start / restart
+cd /home/pbr/apps/scribe-bot && docker compose up --build -d
+
+# View logs
+docker logs -f scribe-bot
+
+# Stop
+docker compose down
+```
+
+---
+
+## Telegram Bot Commands
 
 | Command | Description |
 |---------|-------------|
-| `/start` | Show welcome message and available commands |
-| `/status` | Show active job: filename, step, chunk progress, elapsed time, **and saved HTML path** |
-| `/stop` | Cancel the active job, or cancel all queued jobs for this chat |
-| `/scan` | List files in the server inbox (`/home/pbr/scribe-inbox/`) for processing |
+| `/start` | Welcome message + current backend info |
+| `/status` | Current job progress, queue depth, last completion time |
+| `/stop` | Cancel current or queued jobs |
+| `/scan` | List files in inbox folder → pick to process or OCR |
+| `/switch` | Show current LLM provider |
+| `/models` | Show available models |
 
 ---
 
-## Workflows
+## Processing Modes
 
-### 1. Telegram Upload (≤20 MB)
-Simply send an **audio**, **video**, or **voice message** to the bot.
+When you send a link (YouTube, TikTok, IG, Reddit, news article):
 
-The bot will ask:
-> **🎙️ Transcribe + Summarize** — Full pipeline (transcript + LLM summary)
-> **📝 Transcript Only** — Just the raw transcript
+| Mode | What It Does |
+|------|-------------|
+| **Full Note** 🖼️ | Download audio + video → transcribe → extract frames → summarize → save HTML |
+| **Audio Only** 🎙️ | Download audio only → transcribe → summarize → save HTML (no screenshots) |
+| **Transcript Only** 📝 | Transcribe raw → return text inline (no summary, no save) |
+| **Scrape & Summarize** 📄 | For webpages/Reddit: scrape content → summarize → save HTML with images |
 
-**Tip:** Voice messages are heavily compressed by Telegram and usually well under 5 MB — perfect for quick notes.
+### Long Videos (>5 min)
 
-### 2. Server Inbox (>20 MB or bulk files)
-For large files that exceed Telegram's Bot API limit:
+Auto-routed to **chunked processing**: split into 5-min segments → transcribe each → summarize each → consolidate all into one final HTML note.
+
+---
+
+## OCR (Images & PDFs)
+
+Send a photo or PDF, then tap the OCR button:
+
+| Input | Button | What Happens |
+|-------|--------|-------------|
+| 📸 Photo | 🔍 OCR this photo | Image → Ollama vision → extracted text |
+| 📄 PDF | 🔍 OCR this PDF | `pdftoppm` → each page as PNG → Ollama vision per page → combined text |
+
+**Result:** Returned inline if <4000 chars. Saved to `inbox/` as `.txt` if longer.
+
+**Dependencies:** `poppler-utils` (for `pdftoppm` PDF→PNG conversion)
+
+---
+
+## HTTP API (Port 8920)
+
+Every profile on this VM can send jobs to ScribeBot via curl.
+
+### POST /process
+
+Enqueue a URL for processing. Returns immediately — job runs in the background.
 
 ```bash
-# On your server (or via SFTP/rsync)
-cp my-61-minute-interview.m4a /home/pbr/scribe-inbox/
+# Process a YouTube video (default: full mode)
+curl -X POST http://192.168.0.23:8920/process \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://youtu.be/..."}'
+
+# → {"job_id":"20260607_42","position":1,"status":"queued"}
 ```
 
-Then in Telegram:
-```
-/scan
+**Request body:**
+
+```json
+{
+  "url": "https://...",          // required: the media URL or article link
+  "mode": "full",                // optional: "full" | "audio" | "raw" | "scrape"
+  "source_type": "url_media"     // optional: "url_media" | "webpage"
+                                 //   auto-detected from mode if omitted
+}
 ```
 
-The bot lists inbox files with sizes. Tap **🎙️ Transcribe + Summarize** or **📝 Transcript Only** to start.
+**Mode reference:**
 
-### 3. YouTube / URL
-Paste any supported link directly in chat:
-```
-https://www.youtube.com/watch?v=...
+| mode | source_type | What it does |
+|------|-------------|-------------|
+| `full` (default) | url_media | Audio + frames + summary → HTML note |
+| `audio` | url_media | Audio only + summary → HTML note |
+| `raw` | url_media | Transcript only (inline, no save) |
+| `scrape` | webpage | Scrape webpage/Reddit → summary → HTML note |
+
+### GET /health
+
+Alive check:
+
+```bash
+curl http://192.168.0.23:8920/health
+# → {"status":"ok","service":"scribe-bot"}
 ```
 
-The bot downloads, checks duration, and routes to single-pass or chunked pipeline automatically.
+### GET /status/{job_id}
+
+Check job progress:
+
+```bash
+curl http://192.168.0.23:8920/status/20260607_42
+
+# Queued:
+# → {"job_id":"20260607_42","status":"queued"}
+
+# Processing:
+# → {"job_id":"20260607_42","status":"processing","step":"Transcribing..."}
+
+# Done (check from any profile's curl):
+# → {"job_id":"20260607_42","status":"done","saved_path":"/home/pbr/obsidian/video scribe/..."}
+```
+
+### For Profiles (one-liner)
+
+Add this as a shell function:
+
+```bash
+# ~/.bashrc
+scribebot() {
+  curl -s -X POST http://192.168.0.23:8920/process \
+    -H "Content-Type: application/json" \
+    -d "{\"url\":\"$1\",\"mode\":\"${2:-full}\"}"
+}
+```
+
+Then any profile can:
+
+```bash
+scribebot "https://youtu.be/..." full
+scribebot "https://reddit.com/r/..." scrape
+```
 
 ---
 
-## Chunking Pipeline (Files >5 Minutes)
+## Job Queue
 
-To preserve accuracy and avoid LLM context loss on long media:
-
-1. **Split** — FFmpeg divides the file into ~5-minute chunks
-2. **Transcribe** — Each chunk transcribed independently (async, non-blocking)
-3. **Frame Extract** — For video, one frame per chunk is captured for visual context
-4. **Summarize** — Each chunk's transcript (± frame) is summarized by Ollama
-5. **Consolidate** — All chunk summaries are fed to the LLM for a unified final summary
-6. **Output** — One HTML note with:
-   - Consolidated summary at the top
-   - Collapsible per-segment summaries (with frames)
-   - Full transcript at the bottom
+- **FIFO** — one job at a time
+- **Global lock** — prevents concurrent processing
+- **60s cooldown** between jobs to keep CPU sane
+- **Cancellable** — `/stop` command or manual cancellation
+- Jobs survive the HTTP response — they run in the background until completion
 
 ---
 
-## Model Configuration
+## Development
 
-| Component | Setting | Notes |
-|-----------|---------|-------|
-| **Transcription** | `small` (244M params) | ~10% WER, ~4× real-time on this CPU |
-| **Quantization** | `int8` | CPU-optimized |
-| **Summarization** | `gemini-3-flash-preview:cloud` via Ollama | 1,048,576 token context window |
-| **Chunk Size** | 5 minutes | Threshold for auto-segmentation |
-| **Max Frames** | 5 per note | Embedded in final HTML for visual reference |
-
-### Why `small`?
-On this hardware (Intel i5-8500T, 2 cores, 2GB RAM), `small` is the accuracy/speed/RAM sweet spot:
-
-| Model | Size | WER | Speed | RAM Risk |
-|-------|------|-----|-------|----------|
-| `tiny` | 39M | ~18% | 10× | Safe |
-| `base` | 74M | ~14% | 7× | Safe |
-| `small` | 244M | ~10% | 4× | **Safe** ✅ |
-| `medium` | 769M | ~8% | 2× | Borderline |
-| `large-v3` | 1.5B | ~5% | 1× | OOM likely |
-| `large-v3-turbo` | 809M | ~7% | 8× | OOM risk in 2GB |
-
-A 1-hour file takes roughly 1 hour to process end-to-end with `small`.
-
----
-
-## Tech Stack
-
-- **Runtime:** Docker + Docker Compose
-- **Bot Framework:** `python-telegram-bot` (v20+)
-- **Transcription:** `faster-whisper` (CTranslate2 backend)
-- **Chunking:** `ffmpeg` + `ffprobe`
-- **LLM:** Ollama (local/remote endpoint)
-- **Output:** Custom HTML generator (Obsidian-compatible)
-- **Language:** Python 3.11+
-
----
-
-## Project Structure
+### Project Structure
 
 ```
-.
-├── main.py                  # Telegram bot handlers, routing, job control
-├── docker-compose.yml       # Service definition with CPU/RAM limits
-├── Dockerfile               # Container build
-├── config.env               # Secrets (NOT in git) — TG_TOKEN, OLLAMA_URL, etc.
-├── .gitignore               # Excludes env files, temp dirs, generated notes
+scribe-bot/
+├── main.py                       # Bot logic, API server, entry point
+├── Dockerfile                    # Container build
+├── docker-compose.yml            # Service definition
+├── config.env                    # Secrets & paths
 ├── utils/
-│   ├── transcriber.py       # faster-whisper wrapper (async thread offload)
-│   ├── segmenter.py         # FFmpeg chunking & frame extraction
-│   ├── ollama_client.py     # LLM summarization + chunk consolidation
-│   ├── obsidian.py          # HTML note generation
-│   ├── rate_limiter.py      # Job tracking for /status, /stop
-│   ├── job_queue.py         # Async FIFO queue + JobSpec dataclass
-│   ├── downloader.py        # URL media download (yt-dlp)
-│   └── ...                  # scraper, vision agent, etc.
-├── downloads/               # Temp downloads (gitkeep, cleaned after use)
-├── frames/                  # Temp frames (gitkeep, cleaned after use)
-├── inbox/                   # Temp copies of /scan files (gitkeep)
-└── obsidian/                # Output HTML notes (host-mounted)
+│   ├── ocr.py                    # Vision OCR for images & PDFs
+│   ├── transcriber.py            # faster-whisper async wrapper
+│   ├── downloader.py             # yt-dlp audio/video download
+│   ├── frame_extractor.py        # ffmpeg frame extraction
+│   ├── scraper.py                # Webpage/Reddit scraping
+│   ├── llm_router.py             # Ollama client wrapper
+│   ├── ollama_client.py          # Ollama direct API calls
+│   ├── ai_agent.py               # Generic title detection
+│   ├── vision_agent.py           # Ollama vision calls
+│   ├── segmenter.py              # 5-min chunk splitting
+│   ├── job_queue.py              # FIFO async job queue
+│   ├── obsidian.py               # HTML note generation
+│   └── rate_limiter.py           # Lock, cooldown, job tracking
+└── downloads/                    # Temp downloaded media
 ```
 
----
+### Adding Features
 
-## Environment Variables (`config.env`)
+1. Add your logic to a new `utils/*.py` file
+2. Import in `main.py`
+3. Wire up callbacks or API routes
+4. Rebuild: `docker compose up --build -d`
+
+### Health Check
 
 ```bash
-TG_TOKEN=your_telegram_bot_token
-OLLAMA_URL=http://172.17.0.1:11434
-OLLAMA_MODEL=gemini-3-flash-preview:cloud
-WHISPER_MODEL=small
-WHISPER_DEVICE=cpu
-WHISPER_COMPUTE_TYPE=int8
-WHISPER_LANGUAGE=None      # 'en' = force English, 'ms' = Malay, None = auto-detect
-DEFAULT_CPU_THREADS=0      # 0 = faster-whisper auto
-INBOX_PATH=/app/inbox/
-OBSIDIAN_PATH=/app/obsidian/
+# Verify Ollama connectivity from inside container
+docker exec scribe-bot python3 -c "
+import requests
+r = requests.get('http://172.17.0.1:11434/api/tags', timeout=5)
+models = [m['name'] for m in r.json()['models']]
+print(f'Ollama OK ({len(models)} models)')
+print(f'Has ministral-3: {\"ministral-3:14b-cloud\" in models}')
+"
 ```
 
 ---
 
-## Deployment
+## Configuration
 
-```bash
-# Clone
-git clone git@github.com:something-jujubee/ScribeBot.git
-cd ScribeBot
+All in `config.env`:
 
-# Configure secrets
-cp config.env.example config.env
-nano config.env
-
-# Build & run
-docker compose up --build -d
-
-# View logs
-docker compose logs -f scribe-bot
-```
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TG_BOT_TOKEN` | — | Telegram bot token |
+| `OLLAMA_HOST` | `172.17.0.1:11434` | Ollama endpoint (Docker bridge) |
+| `DEFAULT_MODEL` | `deepseek-v4-flash` | Ollama model for summarization |
+| `OBSIDIAN_PATH` | `/app/obsidian/video scribe/` | Output directory for HTML notes |
+| `DOWNLOADS_PATH` | `/app/downloads/` | Temp download directory |
+| `FRAMES_PATH` | `/app/frames/` | Temp frame storage |
+| `API_PORT` | `8920` | HTTP API listening port |
 
 ---
 
-## Limitations
+## Troubleshooting
 
-- **20 MB upload cap** — Telegram Bot API hard limit. Use `/scan` inbox for larger files.
-- **CPU-bound transcription** — No GPU on this server. Long files take time.
-- **No multi-user isolation** — Built for single-owner use. Job state is global, but queue is FIFO across all chats.
-- **Indirect file hosts** — JumpShare, Filemail, WeTransfer, etc. serve viewer pages, not direct files. The bot cannot download from these.
-
----
-
-## License
-
-Private / Personal use. Not open source.
-
----
-
-Built with patience for slow CPUs. 🐢🔥
+| Symptom | Likely Cause | Fix |
+|---------|-------------|-----|
+| "uncommitted local changes" | Modified tracked files in git | `git checkout -- main.py Dockerfile` → restart |
+| 503 / wrong model | Git dirty state overriding Ollama config | See above |
+| Ollama unreachable | Container can't reach host | `docker exec scribe-bot python3 -c "..."` to test |
+| OCR timeout | Large image (>5MB) | Resize before sending |
+| PDF OCR fails | Missing poppler-utils | `apt-get install poppler-utils` |
+| Reddit 403 | Missing Referer header | Already handled in `scraper.py` |
