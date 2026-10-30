@@ -62,6 +62,7 @@ When you send a link (YouTube, TikTok, IG, Reddit, news article):
 | **Full Note** 🖼️ | Download audio + video → transcribe → extract frames → summarize → save HTML |
 | **Audio Only** 🎙️ | Download audio only → transcribe → summarize → save HTML (no screenshots) |
 | **Transcript Only** 📝 | Transcribe raw → return text inline (no summary, no save) |
+| **Download Video (as-is)** ⬇️ | Grab the original video, send to chat (<50 MB) or save to `downloads/video/` |
 | **Scrape & Summarize** 📄 | For webpages/Reddit: scrape content → summarize → save HTML with images |
 
 ### Long Videos (>5 min)

@@ -6,7 +6,7 @@ import asyncio
 import tempfile
 import time
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 from utils.downloader import download_audio, download_video_lowres, download_video_original, download_mp3, fetch_instagram
@@ -103,6 +103,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🎙️ Audio Summary", callback_data=f"mode_igaudio_{h}")],
             [InlineKeyboardButton("🖼️ Audio + Screenshot Summary", callback_data=f"mode_igshots_{h}")],
             [InlineKeyboardButton("📝 Transcript Only (raw)", callback_data=f"mode_igraw_{h}")],
+            [InlineKeyboardButton("⬇️ Download Video (as-is)", callback_data=f"mode_dl_{h}")],
         ])
         msg = "📥 ScribeBot got the Instagram link! Choose processing mode:"
     elif is_media:
@@ -110,6 +111,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("🖼️ Full Note (audio + screenshots)", callback_data=f"mode_full_{h}")],
             [InlineKeyboardButton("🎙️ Audio Only (no screenshots)", callback_data=f"mode_audio_{h}")],
             [InlineKeyboardButton("📝 Transcript Only (raw)", callback_data=f"mode_raw_{h}")],
+            [InlineKeyboardButton("⬇️ Download Video (as-is)", callback_data=f"mode_dl_{h}")],
         ])
         msg = "📥 ScribeBot received the link! Choose processing mode:"
     else:
@@ -143,7 +145,7 @@ async def mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if stored.get("is_ig"):
         labels = {"igaudio": "Audio Summary", "igshots": "Audio + Screenshot Summary",
-                  "igraw": "Transcript Only"}
+                  "igraw": "Transcript Only", "dl": "Video Download"}
         label = labels.get(mode, mode)
         await query.edit_message_text(f"⏳ Processing with {label}...")
         job = JobSpec(
@@ -158,7 +160,8 @@ async def mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if is_media:
-        label = "Full Note" if mode == "full" else "Audio Only" if mode == "audio" else "Transcript Only"
+        label = {"full": "Full Note", "audio": "Audio Only", "raw": "Transcript Only",
+                 "dl": "Video Download"}.get(mode, mode)
         await query.edit_message_text(f"⏳ Processing with {label} mode...")
         job = JobSpec(
             source_type="url_media",
@@ -1141,7 +1144,9 @@ async def _run_job(app, job):
     st = job.status_msg
     try:
         if job.source_type == "url_media":
-            if is_instagram_url(job.url or ""):
+            if (job.mode or "") == "dl":
+                await _process_download_video(app, job.url, st)
+            elif is_instagram_url(job.url or ""):
                 if (job.mode or "") == "igraw":
                     await _process_instagram_raw(job.url, st)
                 else:
@@ -1194,7 +1199,9 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = stored["url"]
     is_media = stored.get("is_media", True)
     status_msg = await query.message.reply_text("🔄 Retrying with ScribeBot...")
-    if is_instagram_url(url):
+    if (stored.get("mode") or "") == "dl":
+        await _process_download_video(context, url, status_msg)
+    elif is_instagram_url(url):
         await _process_instagram(query, context, url, status_msg, with_shots=True)
     elif is_media:
         await _process_video(query, context, url, status_msg, is_retry=True, mode="full")
@@ -1414,6 +1421,49 @@ TG_SEND_LIMIT_MB = 50
 def _mb(size_bytes: int) -> str:
     return f"{size_bytes / 1024 / 1024:.1f} MB" if size_bytes > 1024 * 1024 else f"{size_bytes / 1024:.1f} KB"
 
+async def _deliver_downloaded_video(status_msg, path, title, size):
+    """Send the downloaded file to chat as a document (original bytes, as-is).
+
+    Deletes the server copy after a successful send; keeps it on
+    downloads/video/ when the send fails or the file exceeds the 50 MB
+    bot-upload limit.
+    """
+    size_str = _mb(size)
+    host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
+
+    if size <= TG_SEND_LIMIT_MB * 1024 * 1024:
+        await status_msg.edit_text(
+            f"✅ Downloaded: {title} ({size_str})\n📤 Sending to your device...",
+            parse_mode=None,
+        )
+        try:
+            with open(path, "rb") as f:
+                await status_msg.reply_document(
+                    document=f,
+                    filename=os.path.basename(path),
+                    caption=f"{title} ({size_str})",
+                    parse_mode=None,
+                )
+            # Already delivered to the device — remove the server copy
+            os.remove(path)
+            logger.info(f"dl sent {os.path.basename(path)} ({size_str}) — cleaned up")
+            return
+        except Exception as e:
+            logger.warning(f"dl Telegram send failed, keeping server copy: {e}")
+            await status_msg.edit_text(
+                f"✅ Downloaded: {title} ({size_str})\n"
+                f"📤 Send to chat failed ({str(e)[:100]}) — kept on server:\n{host_path}",
+                parse_mode=None,
+            )
+    else:
+        # Too big for Telegram 50 MB — it stays saved on the server/share
+        await status_msg.edit_text(
+            f"✅ Downloaded and saved: {title} ({size_str})\n"
+            f"📁 Too big for Telegram (50 MB limit) — saved on server:\n{host_path}",
+            parse_mode=None,
+        )
+        logger.info(f"dl saved {os.path.basename(path)} ({size_str}) — kept on server")
+
 async def dl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Download a video as-is and send it back / save it on the device.
 
@@ -1448,41 +1498,35 @@ async def dl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.edit_text(f"❌ Download failed: {str(e)[:200]}")
         return
 
-    size_str = _mb(size)
-    host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
+    await _deliver_downloaded_video(status_msg, path, title, size)
 
-    if size <= TG_SEND_LIMIT_MB * 1024 * 1024:
-        await status_msg.edit_text(
-            f"✅ Downloaded: {title} ({size_str})\n📤 Sending to your device...",
-            parse_mode=None,
+
+async def _process_download_video(context, url, status_msg):
+    """Queued variant of /dl (triggered by the ⬇️ button on link keyboards)."""
+    PROCESSING_STATUS["active"] = True
+    start_job(url)
+
+    try:
+        await update_status(status_msg, "⬇️ Downloading video as-is (original quality)...")
+        path, title, size = await asyncio.to_thread(
+            download_video_original, url, VIDEO_DL_PATH, COOKIES_FILE
         )
-        try:
-            with open(path, "rb") as f:
-                await update.message.reply_document(
-                    document=f,
-                    filename=os.path.basename(path),
-                    caption=f"{title} ({size_str})",
-                    parse_mode=None,
-                )
-            # Already delivered to the device — remove the server copy
-            os.remove(path)
-            logger.info(f"/dl sent {os.path.basename(path)} ({size_str}) — cleaned up")
-            return
-        except Exception as e:
-            logger.warning(f"/dl Telegram send failed, keeping server copy: {e}")
-            await status_msg.edit_text(
-                f"✅ Downloaded: {title} ({size_str})\n"
-                f"📤 Send to chat failed ({str(e)[:100]}) — kept on server:\n{host_path}",
-                parse_mode=None,
-            )
-    else:
-        # Too big for Telegram 50 MB — it stays saved on the server/share
-        await status_msg.edit_text(
-            f"✅ Downloaded and saved: {title} ({size_str})\n"
-            f"📁 Too big for Telegram (50 MB limit) — saved on server:\n{host_path}",
-            parse_mode=None,
-        )
-        logger.info(f"/dl saved {os.path.basename(path)} ({size_str}) — kept on server")
+        await _deliver_downloaded_video(status_msg, path, title, size)
+    except Exception as e:
+        logger.error(f"Download-button job failed for {url}: {e}")
+        h = _url_hash(url)
+        retry_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Retry", callback_data=f"retry_{h}")]])
+        context.bot_data[h] = {"url": url, "is_media": True, "is_ig": is_instagram_url(url), "mode": "dl"}
+        error_msg = f"❌ ScribeBot error: {str(e)[:200]}"
+        await update_status(status_msg, error_msg)
+        await status_msg.reply_text(error_msg, parse_mode=None, reply_markup=retry_keyboard)
+
+    finally:
+        reset_job()
+        PROCESSING_STATUS["active"] = False
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -1933,6 +1977,22 @@ if __name__ == "__main__":
         site = web.TCPSite(runner, "0.0.0.0", API_PORT)
         await site.start()
         logger.info(f"HTTP API listening on 0.0.0.0:{API_PORT}")
+
+        # Telegram slash-command menu (what shows in the bot's /commands UI)
+        await application.bot.set_my_commands([
+            BotCommand("start", "Welcome & backend info"),
+            BotCommand("dl", "Download a video as-is: /dl <url>"),
+            BotCommand("convert", "YouTube → MP3: /convert <url>"),
+            BotCommand("scan", "Scan inbox for unprocessed files"),
+            BotCommand("status", "Current job status & queue"),
+            BotCommand("stop", "Cancel current/queued jobs"),
+            BotCommand("models", "Show active AI backend"),
+            BotCommand("switch", "Toggle AI backend"),
+            BotCommand("pano", "Panorama stitch: /pano [DSCxxxxx]"),
+            BotCommand("pstatus", "Live pano progress"),
+            BotCommand("delete", "Delete last pano's JPGs"),
+            BotCommand("help", "List all commands"),
+        ])
 
         # Start Telegram bot with polling
         await application.initialize()
