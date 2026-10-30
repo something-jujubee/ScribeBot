@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
-from utils.downloader import download_audio, download_video_lowres, download_mp3, fetch_instagram
+from utils.downloader import download_audio, download_video_lowres, download_video_original, download_mp3, fetch_instagram
 from utils.frame_extractor import extract_frames
 from utils.ai_agent import is_generic_title
 from utils.llm_router import (
@@ -47,7 +47,7 @@ DOWNLOADS_PATH = os.getenv("DOWNLOADS_PATH")
 COOKIES_FILE = os.getenv("COOKIES_FILE")
 FRAMES_PATH = os.getenv("FRAMES_PATH", "/app/frames")
 INBOX_PATH = os.getenv("INBOX_PATH", "/app/inbox")
-RESEARCH_PATH = os.getenv("RESEARCH_PATH", "/app/obsidian/Research/")
+RESEARCH_PATH = os.getenv("RESEARCH_PATH", "/app/obsidian/10_Personal/Research/")
 
 job_queue = get_job_queue()
 
@@ -1345,6 +1345,89 @@ async def convert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ════════════════════════════════════════════════════════════════════
+# /dl — Download video as-is (no re-encode), any site yt-dlp supports
+#       (covers everything Video DownloadHelper does, and more)
+# ════════════════════════════════════════════════════════════════════
+
+VIDEO_DL_PATH = os.getenv("VIDEO_DL_PATH", "/app/downloads/video")
+# Telegram bots can send documents up to 50 MB
+TG_SEND_LIMIT_MB = 50
+
+def _mb(size_bytes: int) -> str:
+    return f"{size_bytes / 1024 / 1024:.1f} MB" if size_bytes > 1024 * 1024 else f"{size_bytes / 1024:.1f} KB"
+
+async def dl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Download a video as-is and send it back / save it on the device.
+
+    Usage: /dl <url>
+    Saves the original file to <host>/apps/scribe-bot/downloads/video/ and
+    sends it as a Telegram document when it fits the 50 MB bot-upload limit.
+    """
+    args = context.args
+    if not args:
+        await update.message.reply_text(
+            "Usage: /dl <url>\n\n"
+            "Downloads the video as-is (original streams, no re-encode) and saves it "
+            "to downloads/video/ on the server. Files under 50 MB are also sent back "
+            "here to your device."
+        )
+        return
+
+    url = args[0]
+    if not url.startswith("http"):
+        await update.message.reply_text("❌ Please send a valid URL.")
+        return
+
+    status_msg = await update.message.reply_text("⬇️ Downloading video as-is (original quality)...")
+
+    try:
+        # Run the blocking yt-dlp call off the event loop so the bot keeps working
+        path, title, size = await asyncio.to_thread(
+            download_video_original, url, VIDEO_DL_PATH, COOKIES_FILE
+        )
+    except Exception as e:
+        logger.error(f"/dl failed for {url}: {e}")
+        await status_msg.edit_text(f"❌ Download failed: {str(e)[:200]}")
+        return
+
+    size_str = _mb(size)
+    host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
+
+    if size <= TG_SEND_LIMIT_MB * 1024 * 1024:
+        await status_msg.edit_text(
+            f"✅ Downloaded: {title} ({size_str})\n📤 Sending to your device...",
+            parse_mode=None,
+        )
+        try:
+            with open(path, "rb") as f:
+                await update.message.reply_document(
+                    document=f,
+                    filename=os.path.basename(path),
+                    caption=f"{title} ({size_str})",
+                    parse_mode=None,
+                )
+            # Already delivered to the device — remove the server copy
+            os.remove(path)
+            logger.info(f"/dl sent {os.path.basename(path)} ({size_str}) — cleaned up")
+            return
+        except Exception as e:
+            logger.warning(f"/dl Telegram send failed, keeping server copy: {e}")
+            await status_msg.edit_text(
+                f"✅ Downloaded: {title} ({size_str})\n"
+                f"📤 Send to chat failed ({str(e)[:100]}) — kept on server:\n{host_path}",
+                parse_mode=None,
+            )
+    else:
+        # Too big for Telegram 50 MB — it stays saved on the server/share
+        await status_msg.edit_text(
+            f"✅ Downloaded and saved: {title} ({size_str})\n"
+            f"📁 Too big for Telegram (50 MB limit) — saved on server:\n{host_path}",
+            parse_mode=None,
+        )
+        logger.info(f"/dl saved {os.path.basename(path)} ({size_str}) — kept on server")
+
+
+# ════════════════════════════════════════════════════════════════════
 # /help — List all commands
 # ════════════════════════════════════════════════════════════════════
 
@@ -1363,7 +1446,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "`/stop` — Cancel current/queued jobs\n"
         "`/models` — Show active AI backend\n"
         "`/switch` — Toggle AI backend\n"
-        "`/convert <url>` — Download YouTube as MP3\n\n"
+        "`/convert <url>` — Download YouTube as MP3\n"
+        "`/dl <url>` — Download video as-is (original quality, any site)\n"
         "**Panorama Stitch**\n"
         "`/pano [DSCxxxxx]` — Start pano stitch from Taildrop JPGs\n"
         "`/pstatus` — Show live pano progress (includes job ID)\n"
@@ -1715,6 +1799,43 @@ async def api_convert(request: web.Request) -> web.Response:
         return web.json_response({"error": str(e)[:200]}, status=500)
 
 
+async def api_dl(request: web.Request) -> web.Response:
+    """POST /dl — download a video as-is and save it under downloads/video/.
+
+    Body (JSON):
+      {"url": "https://..."}
+
+    Returns: {"status": "ok", "title": "...", "video_path": "...", "host_path":
+    "...", "size_bytes": N}. The file is NOT cleaned up automatically; the
+    host_path is reachable via the scribe-bot downloads folder on the host.
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON body"}, status=400)
+
+    url = data.get("url")
+    if not url:
+        return web.json_response({"error": "url is required"}, status=400)
+
+    try:
+        path, title, size = await asyncio.to_thread(
+            download_video_original, url, VIDEO_DL_PATH, COOKIES_FILE
+        )
+        host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
+        logger.info(f"API /dl: {title} → {path} ({size} bytes)")
+        return web.json_response({
+            "status": "ok",
+            "title": title,
+            "video_path": path,
+            "host_path": host_path,
+            "size_bytes": size,
+        })
+    except Exception as e:
+        logger.error(f"API /dl failed: {e}")
+        return web.json_response({"error": str(e)[:200]}, status=500)
+
+
 # ── Modified entry point ─────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -1727,6 +1848,7 @@ if __name__ == "__main__":
     application.add_handler(CommandHandler("stop", stop_command))
     application.add_handler(CommandHandler("switch", switch_command))
     application.add_handler(CommandHandler("convert", convert_command))
+    application.add_handler(CommandHandler("dl", dl_command))
     application.add_handler(CommandHandler("pano", pano_command))
     application.add_handler(CommandHandler("delete", delete_command))
     application.add_handler(CommandHandler("pstatus", pstatus_command))
@@ -1746,6 +1868,7 @@ if __name__ == "__main__":
         web_app.router.add_post("/process", api_process)
         web_app.router.add_get("/status/{job_id}", api_status)
         web_app.router.add_post("/convert", api_convert)
+        web_app.router.add_post("/dl", api_dl)
 
         runner = web.AppRunner(web_app)
         await runner.setup()

@@ -19,7 +19,7 @@ HTTP API ──┤ (port 8920)
 - **Transcription:** faster-whisper (small model, CPU int8) — multilingual (EN/MS/CN)
 - **LLM:** Ollama (`ministral-3:14b-cloud`) — summary, tags, titles, vision
 - **OCR:** Same Ollama model via vision API
-- **Storage:** Self-contained HTML notes → Obsidian vault at `/home/pbr/obsidian/video scribe/`
+- **Storage:** Self-contained HTML notes → Obsidian vault at `/home/pbr/obsidian/10_Personal/Research/Video Scribe/`
 
 ---
 
@@ -45,6 +45,8 @@ docker compose down
 | `/start` | Welcome message + current backend info |
 | `/status` | Current job progress, queue depth, last completion time |
 | `/stop` | Cancel current or queued jobs |
+| `/convert <url>` | YouTube → MP3 download, sent back as audio |
+| `/dl <url>` | Download video **as-is** (original streams, no re-encode). <50 MB → sent to chat; bigger → saved to `downloads/video/` |
 | `/scan` | List files in inbox folder → pick to process or OCR |
 | `/switch` | Show current LLM provider |
 | `/models` | Show available models |
@@ -143,7 +145,7 @@ curl http://192.168.0.23:8920/status/20260607_42
 # → {"job_id":"20260607_42","status":"processing","step":"Transcribing..."}
 
 # Done (check from any profile's curl):
-# → {"job_id":"20260607_42","status":"done","saved_path":"/home/pbr/obsidian/video scribe/..."}
+# → {"job_id":"20260607_42","status":"done","saved_path":"/home/pbr/obsidian/10_Personal/Research/Video Scribe/..."}
 ```
 
 ### For Profiles (one-liner)
@@ -167,6 +169,22 @@ scribebot "https://reddit.com/r/..." scrape
 ```
 
 ---
+
+### POST /dl
+
+Download a video **as-is** (no re-encode) from any site yt-dlp supports — that
+covers every site Video DownloadHelper (dwhelper) does and more (~1700+
+extractors, incl. HLS/DASH via the generic extractor).
+
+```bash
+curl -X POST http://192.168.0.23:8920/dl \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://example.com/page-with-video"}'
+# → {"status":"ok","title":"...","video_path":"/app/downloads/video/...","host_path":"/home/pbr/apps/scribe-bot/downloads/video/...","size_bytes":N}
+```
+
+Files land in `downloads/video/` on the host and are **not** auto-deleted —
+clean up manually when needed.
 
 ## Job Queue
 
@@ -236,7 +254,7 @@ All in `config.env`:
 | `TG_BOT_TOKEN` | — | Telegram bot token |
 | `OLLAMA_HOST` | `172.17.0.1:11434` | Ollama endpoint (Docker bridge) |
 | `DEFAULT_MODEL` | `deepseek-v4-flash` | Ollama model for summarization |
-| `OBSIDIAN_PATH` | `/app/obsidian/video scribe/` | Output directory for HTML notes |
+| `OBSIDIAN_PATH` | `/app/obsidian/10_Personal/Research/Video Scribe/` | Output directory for HTML notes |
 | `DOWNLOADS_PATH` | `/app/downloads/` | Temp download directory |
 | `FRAMES_PATH` | `/app/frames/` | Temp frame storage |
 | `API_PORT` | `8920` | HTTP API listening port |

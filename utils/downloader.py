@@ -21,6 +21,9 @@ def download_audio(url, downloads_path, cookies_path):
         'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
         'quiet': True,
         'no_warnings': True,
+        # 2026-10: YouTube bot-walls datacenter IPs; these clients accept the
+        # anonymous-visitor cookies baked into cookies.txt (web needs PO token).
+        'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'tv', 'web']}},
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -53,6 +56,8 @@ def download_mp3(url, output_path, cookies_path):
         'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
         'quiet': True,
         'no_warnings': True,
+        # 2026-10: see note in download_audio — clients that work from this IP
+        'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'tv', 'web']}},
         'postprocessors': [{
             'key': 'FFmpegExtractAudio',
             'preferredcodec': 'mp3',
@@ -92,6 +97,9 @@ def download_video_lowres(url, downloads_path, cookies_path):
         'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
         'quiet': True,
         'no_warnings': True,
+        # 2026-10: YouTube bot-walls datacenter IPs; these clients accept the
+        # anonymous-visitor cookies baked into cookies.txt (web needs PO token).
+        'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'tv', 'web']}},
     }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -113,6 +121,66 @@ def download_video_lowres(url, downloads_path, cookies_path):
         return matches[0], title
 
 
+def download_video_original(url, downloads_path, cookies_path):
+    """Download a video essentially **as-is** (no re-encode) to its own folder.
+
+    Format policy — mirrors Video DownloadHelper (dwhelper) coverage:
+    - yt-dlp site extractors (~1700+) are a superset of dwhelper's (~1000)
+    - HLS (m3u8) and DASH (mpd) streams handled the same way dwhelper does
+    - 'bestvideo*+bestaudio/best' picks the highest-quality streams and the
+      most complete single format; ffmpeg only *remuxes* (stream copy, -c
+      copy) when separate video/audio streams must be joined. Content served
+      as one complete file is saved bit-for-bit.
+
+    Returns (path, title, size_bytes).
+    """
+    Path(downloads_path).mkdir(parents=True, exist_ok=True)
+
+    ydl_opts = {
+        'format': 'bestvideo*+bestaudio/best',
+        'outtmpl': os.path.join(downloads_path, '%(title).180s.%(ext)s'),
+        'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
+        'quiet': True,
+        'no_warnings': True,
+        # Only merges when streams are separate; stream-copy, never re-encode
+        'merge_output_format': 'mp4/webm/mkv',
+        'retries': 3,
+        'fragment_retries': 10,
+        'nopost': True,  # skip transcoding postprocessors entirely
+        # 2026-10: YouTube bot-walls datacenter IPs; these clients accept the
+        # anonymous-visitor cookies baked into cookies.txt (web needs PO token).
+        'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'tv', 'web']}},
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+
+    entries = info.get('entries') or [info]
+    first = entries[0] if entries else {}
+    title = info.get('title') or first.get('title') or 'unknown_video'
+
+    path = None
+    for entry in entries:
+        p = entry.get('_filename') or (
+            (entry.get('requested_downloads') or [{}])[0].get('filepath')
+        )
+        if p and os.path.exists(p):
+            path = p
+            break
+
+    if not path:
+        # last resort: newest non-.part file in the target dir
+        candidates = [
+            os.path.join(downloads_path, f) for f in os.listdir(downloads_path)
+            if not f.endswith(('.part', '.ytdl', '.tmp')) and not f.endswith('.part-frag0')
+        ]
+        if not candidates:
+            raise FileNotFoundError(f"No downloaded file found in {downloads_path} for {url}")
+        path = max(candidates, key=os.path.getmtime)
+
+    return path, title, os.path.getsize(path)
+
+
 def fetch_instagram(url, downloads_path, cookies_path):
     """Download an Instagram reel or post (video, or carousel images).
 
@@ -130,6 +198,9 @@ def fetch_instagram(url, downloads_path, cookies_path):
         'cookiefile': cookies_path if os.path.exists(cookies_path) else None,
         'quiet': True,
         'no_warnings': True,
+        # 2026-10: YouTube bot-walls datacenter IPs; these clients accept the
+        # anonymous-visitor cookies baked into cookies.txt (web needs PO token).
+        'extractor_args': {'youtube': {'player_client': ['mweb', 'web_embedded', 'tv', 'web']}},
     }
 
     try:
