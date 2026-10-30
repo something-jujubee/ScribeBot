@@ -70,6 +70,19 @@ Auto-routed to **chunked processing**: split into 5-min segments → transcribe 
 
 ---
 
+### Instagram Links
+
+IG links get three buttons:
+
+| Button | What It Does |
+|--------|--------------|
+| **Audio Summary** 🎙️ | Fetch post → transcribe + summarize → Research note (no screenshots) |
+| **Audio + Screenshot Summary** 🖼️ | Same, but extracts up to 3 key frames into the note |
+| **Transcript Only** 📝 | Fetch post → return raw transcript/caption inline (no summary, no save) |
+
+For video reels the transcript comes from audio; for photo/carousel posts the
+bot reads each image via Ollama vision instead.
+
 ## OCR (Images & PDFs)
 
 Send a photo or PDF, then tap the OCR button:

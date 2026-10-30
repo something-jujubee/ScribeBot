@@ -102,6 +102,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🎙️ Audio Summary", callback_data=f"mode_igaudio_{h}")],
             [InlineKeyboardButton("🖼️ Audio + Screenshot Summary", callback_data=f"mode_igshots_{h}")],
+            [InlineKeyboardButton("📝 Transcript Only (raw)", callback_data=f"mode_igraw_{h}")],
         ])
         msg = "📥 ScribeBot got the Instagram link! Choose processing mode:"
     elif is_media:
@@ -141,7 +142,9 @@ async def mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_msg = query.message
 
     if stored.get("is_ig"):
-        label = "Audio Summary" if mode == "igaudio" else "Audio + Screenshot Summary"
+        labels = {"igaudio": "Audio Summary", "igshots": "Audio + Screenshot Summary",
+                  "igraw": "Transcript Only"}
+        label = labels.get(mode, mode)
         await query.edit_message_text(f"⏳ Processing with {label}...")
         job = JobSpec(
             source_type="url_media",
@@ -478,6 +481,58 @@ async def _process_instagram(update, context, url, status_msg, with_shots=True):
         logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
         await asyncio.sleep(COOLDOWN_SECONDS)
 
+
+async def _process_instagram_raw(url, status_msg):
+    """Instagram post → transcript/vision text inline only (no summary, no HTML note)."""
+    PROCESSING_STATUS["active"] = True
+    start_job(url)
+    media = None
+
+    try:
+        await update_status(status_msg, "📥 Fetching Instagram post...")
+        media = await asyncio.to_thread(fetch_instagram, url, DOWNLOADS_PATH, COOKIES_FILE)
+        caption = (media["caption"] or "").strip()
+        video = media["video"]
+        images = media["images"]
+
+        if video:
+            try:
+                await update_status(status_msg, "🎙 Transcribing audio...")
+                transcript = await transcribe_audio(video)
+            except Exception as e:
+                logger.error(f"Instagram transcription failed: {e}")
+                transcript = f"[Transcription failed: {e}]"
+            body = f"Caption:\n{caption}\n\nTranscript:\n{transcript}".strip()
+        elif images:
+            await update_status(status_msg, f"🖼 Reading {len(images)} image(s) with vision...")
+            texts = []
+            for img_path in images:
+                try:
+                    texts.append(await describe_image(img_path))
+                except Exception as e:
+                    logger.warning(f"Vision describe failed for {img_path}: {e}")
+            body = f"Caption:\n{caption}\n\nImage content:\n" + "\n\n".join(texts)
+        else:
+            body = caption
+
+        if not body.strip():
+            body = "[No caption, transcript, or image text could be extracted.]"
+
+        # Return inline, like media 'raw' mode — 3500 chars cap
+        await status_msg.reply_text(f"📝 Transcript:\n\n{body[:3500]}", parse_mode=None)
+
+    except Exception as e:
+        logger.error(f"Instagram raw processing failed {url}: {e}")
+        await update_status(status_msg, f"❌ ScribeBot error: {str(e)[:200]}")
+
+    finally:
+        if media:
+            _cleanup_media(media.get("video"), None, list(media.get("images") or []))
+        PROCESSING_STATUS["active"] = False
+        reset_job()
+        PROCESSING_STATUS["last_complete_time"] = asyncio.get_event_loop().time()
+        logger.info(f"⏱️ Cooldown: sleeping {COOLDOWN_SECONDS}s before next request...")
+        await asyncio.sleep(COOLDOWN_SECONDS)
 
 # ════════════════════════════════════════════════════════════════════
 # Webpage / Reddit scraping pipeline
@@ -1087,8 +1142,11 @@ async def _run_job(app, job):
     try:
         if job.source_type == "url_media":
             if is_instagram_url(job.url or ""):
-                with_shots = (job.mode or "") not in ("igaudio", "audio")
-                await _process_instagram(None, app, job.url, st, with_shots=with_shots)
+                if (job.mode or "") == "igraw":
+                    await _process_instagram_raw(job.url, st)
+                else:
+                    with_shots = (job.mode or "") not in ("igaudio", "audio")
+                    await _process_instagram(None, app, job.url, st, with_shots=with_shots)
             else:
                 class DummyUpdate:
                     pass
