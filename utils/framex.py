@@ -643,28 +643,30 @@ def download(plan: dict, out_dir: str, quality: str | None = None,
             )
         srt = None
         if want_subs:
-            tmp_srt = _download_subs(plan, tmp, referer)
-            if tmp_srt:
-                srt = os.path.splitext(out_path)[0] + ".srt"
-                shutil.copyfile(tmp_srt, srt)
+            if pick_sub(plan):
+                tmp_srt = _download_subs(plan, tmp, referer)
+                if tmp_srt:
+                    srt = os.path.splitext(out_path)[0] + ".srt"
+                    shutil.copyfile(tmp_srt, srt)
+            else:
+                logger.info(f"frameXTV: no English subtitles for {plan['title']}")
         return out_path, size, srt
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def pick_sub(plan: dict) -> dict | None:
-    """Best subtitle track: English (default first), else the default, else any."""
-    subs = [s for s in (plan.get("subs") or []) if s.get("url")]
-    if not subs:
+    """English subtitle track only (default one first). No English → nothing."""
+    eng = [
+        s for s in (plan.get("subs") or [])
+        if s.get("url") and (s.get("lang") or s.get("language") or "").lower().startswith("en")
+    ]
+    if not eng:
         return None
-    eng = [s for s in subs if (s.get("lang") or "").lower().startswith("en")]
-    for pool in (eng, subs):
-        for s in pool:
-            if s.get("isDefault"):
-                return s
-        if pool:
-            return pool[0]
-    return None
+    for s in eng:
+        if s.get("isDefault"):
+            return s
+    return eng[0]
 
 
 def _download_subs(plan: dict, tmp: str, referer: str) -> str | None:
