@@ -113,12 +113,19 @@ def _get(url: str, headers: dict | None = None, stream: bool = False, timeout: i
     return requests.get(url, headers=h, timeout=timeout, stream=stream)
 
 
-def resolve_stream(meta: dict, timeout: int = 45) -> dict:
-    """Call the frameXTV stream API and return its JSON payload."""
+def resolve_stream(meta: dict, timeout: int = 45, provider: str | None = None) -> dict:
+    """Call the frameXTV stream API and return its JSON payload.
+
+    With `provider` set we try a single mirror per base and return whatever it
+    says (an empty answer from one provider is a real answer, not a mirror
+    failure) — the site's own player asks the same endpoint per provider.
+    """
     params = {"type": meta["kind"], "id": meta["tmdb"]}
     if meta["kind"] == "tv":
         params["season"] = meta["season"]
         params["episode"] = meta["episode"]
+    if provider:
+        params["provider"] = provider
     qs = "&".join(f"{k}={v}" for k, v in params.items())
 
     last_err = None
@@ -135,10 +142,28 @@ def resolve_stream(meta: dict, timeout: int = 45) -> dict:
             payload = r.json()
             if payload.get("success") and payload.get("sources"):
                 return payload
+            if provider:
+                return payload
             last_err = f"{base}: no sources ({str(payload)[:120]})"
         except Exception as e:  # noqa: BLE001 - try the next mirror
             last_err = f"{base}: {e}"
     raise RuntimeError(f"frameXTV stream lookup failed — {last_err}")
+
+
+def list_providers() -> list[str]:
+    """Provider ids in the order the site's player tries them (API order)."""
+    for base in API_BASES:
+        try:
+            r = _get(f"{base}/api/providers", headers={"Referer": f"{SITE}/"}, timeout=20)
+            if r.status_code != 200:
+                continue
+            provs = r.json().get("providers") or []
+            ids = [p["id"] for p in provs if p.get("id")]
+            if ids:
+                return ids
+        except Exception as e:  # noqa: BLE001 - try the next mirror
+            logger.info(f"frameXTV provider list failed ({base}): {e}")
+    return []
 
 
 def _unwrap_source(src: dict) -> dict | None:
@@ -271,16 +296,46 @@ def _quality_key(height: int, bandwidth: int) -> str:
 # ── plan builder ────────────────────────────────────────────────────
 
 def build_plan(url: str) -> dict:
-    """Resolve every real video quality + audio tracks for a frameXTV link."""
+    """Resolve every real video quality + audio tracks for a frameXTV link.
+
+    The bare API call fans out over the providers it knows about. The site's
+    player, when that fails, walks /api/providers one by one — and some titles
+    (e.g. TMDB 1538497) only play through a specific one, so we do the same.
+    """
     meta = parse_framex_url(url)
     if not meta:
         raise RuntimeError("Not a frameXTV watch/movie/tv link")
 
-    payload = resolve_stream(meta)
     title, year = _lookup_title(meta)
-
     last_err = None
-    for src in payload["sources"]:
+    last_payload: dict = {}
+    for payload in _candidate_payloads(meta):
+        last_payload = payload
+        plan, last_err = _plan_from_payload(payload, meta, title, year, last_err)
+        if plan:
+            logger.info(f"frameXTV resolved via {payload.get('provider')} ({plan['server']})")
+            return plan
+
+    raise RuntimeError(_no_stream_message(last_payload, title, year, last_err))
+
+
+def _candidate_payloads(meta: dict):
+    """Bare API call first, then each provider the player would try."""
+    try:
+        yield resolve_stream(meta)
+    except Exception as e:  # noqa: BLE001 - providers may still have it
+        logger.info(f"frameXTV fan-out lookup failed: {e}")
+    for pid in list_providers():
+        try:
+            yield resolve_stream(meta, provider=pid)
+        except Exception as e:  # noqa: BLE001 - keep walking the list
+            logger.info(f"frameXTV provider {pid} lookup failed: {e}")
+
+
+def _plan_from_payload(payload: dict, meta: dict, title: str, year: str,
+                       last_err: str | None) -> tuple[dict | None, str | None]:
+    """First playable plan out of one API payload, plus the reason it failed."""
+    for src in payload.get("sources") or []:
         un = _unwrap_source(src)
         if not un:
             continue
@@ -317,7 +372,7 @@ def build_plan(url: str) -> dict:
                 "audios": [{"key": "none", "label": "No audio track", "lang": "", "default": True, "playlist": None}],
                 "subs": payload.get("subtitles") or [],
                 "imdb_id": payload.get("imdbId"),
-            }
+            }, last_err
 
         parsed = _parse_master(master, un["playlist"])
         qualities = []
@@ -378,9 +433,9 @@ def build_plan(url: str) -> dict:
             "audios": audios,
             "subs": payload.get("subtitles") or [],
             "imdb_id": payload.get("imdbId"),
-        }
+        }, last_err
 
-    raise RuntimeError(_no_stream_message(payload, title, year, last_err))
+    return None, last_err
 
 
 def _no_stream_message(payload: dict, title: str, year: str, last_err: str | None) -> str:
@@ -579,6 +634,9 @@ def download(plan: dict, out_dir: str, quality: str | None = None,
         cmd += ["-map", "0:v:0"]
         if apath:
             cmd += ["-map", "1:a:0"]
+        else:
+            # No separate audio rendition: the provider muxed it into the video.
+            cmd += ["-map", "0:a?"]
         if subpath:
             cmd += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
         cmd += ["-c", "copy", "-movflags", "+faststart", "-metadata", f"title={plan['title']}"]

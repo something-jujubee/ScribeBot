@@ -1453,7 +1453,7 @@ async def framex_offer(reply_to, context, url):
 
     title = plan["title"] + (f" ({plan['year']})" if plan.get("year") else "")
     audios = [a for a in plan["audios"] if a.get("playlist")]
-    audio_line = ", ".join(a["label"] for a in audios) or "no audio track"
+    audio_line = ", ".join(a["label"] for a in audios) or "embedded in the video stream"
 
     rows = []
     for q in plan["qualities"]:
