@@ -5,16 +5,13 @@ import logging
 import tempfile
 import subprocess
 import shutil
-import requests
 
 logger = logging.getLogger(__name__)
 
-from utils.ollama_client import MODEL_NAME
+from utils.openrouter_client import generate_sync
 
-OLLAMA_URL = "http://172.17.0.1:11434/api/generate"
-# OCR is a vision call — must use the same model as all other ScribeBot vision
-# (gemma4:31b-cloud). Imported from ollama_client so it can never drift.
-OCR_MODEL = MODEL_NAME
+# OCR is a vision call through the OpenRouter model chain (same models as all
+# other ScribeBot vision — no drift possible, single client).
 OCR_PROMPT = (
     "Extract ALL text from this image. Preserve the original language — "
     "do not translate. Output only the text content, no commentary or analysis."
@@ -24,24 +21,15 @@ OCR_PROMPT = (
 # ── Sync helpers (run via asyncio.to_thread) ──────────────────────────
 
 def _ocr_single_image(image_path: str) -> str:
-    """OCR one image via Ollama vision. Called in a thread."""
+    """OCR one image via OpenRouter vision. Called in a thread."""
     with open(image_path, "rb") as f:
         b64 = base64.b64encode(f.read()).decode()
-
-    payload = {
-        "model": OCR_MODEL,
-        "prompt": OCR_PROMPT,
-        "images": [b64],
-        "stream": False,
-    }
 
     size_mb = os.path.getsize(image_path) / (1024 * 1024)
     if size_mb > 5:
         logger.warning(f"Large image ({size_mb:.1f} MB) — OCR may be slow")
 
-    r = requests.post(OLLAMA_URL, json=payload, timeout=180)
-    r.raise_for_status()
-    return r.json().get("response", "").strip()
+    return generate_sync(OCR_PROMPT, images_b64=[b64], timeout=180)
 
 
 def _ocr_pdf_sync(pdf_path: str) -> str:

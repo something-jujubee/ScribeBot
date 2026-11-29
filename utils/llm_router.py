@@ -1,7 +1,7 @@
 """
-LLM provider — Ollama (local) only.
+LLM provider — OpenRouter only (Ollama deprecated 2026-11-17).
 
-All functions proxy to utils.ollama_client.
+All functions proxy to utils.openrouter_client.
 """
 import os
 import logging
@@ -15,20 +15,20 @@ _PROVIDER_MODULE = None
 
 
 def _resolve_provider():
-    """Return ollama module — cached after first call."""
+    """Return openrouter module — cached after first call."""
     global _PROVIDER_MODULE
     if _PROVIDER_MODULE is not None:
         return _PROVIDER_MODULE
 
-    import utils.ollama_client as mod
+    import utils.openrouter_client as mod
     _PROVIDER_MODULE = mod
-    logger.info("LLM provider initialised: ollama")
+    logger.info("LLM provider initialised: openrouter")
     return mod
 
 
 def get_provider() -> str:
     """Return the currently active provider name."""
-    return "ollama"
+    return "openrouter"
 
 
 # ── Re-exported functions ──────────────────────────────────────────────
