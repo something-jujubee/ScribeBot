@@ -585,12 +585,11 @@ def pick_quality(plan: dict, key: str | None) -> dict:
 
 
 def download(plan: dict, out_dir: str, quality: str | None = None,
-             audio: str | None = None, want_subs: bool = False,
-             on_progress=None) -> tuple[str, int]:
-    """Download one quality + one audio track, mux to MP4. Returns (path, size).
+             audio: str | None = None, want_subs: bool = True,
+             on_progress=None) -> tuple[str, int, str | None]:
+    """Download one quality + one audio track, mux to MP4. Returns (path, size, srt).
 
-    Subtitles are deliberately not muxed (Jujubz's call, 2026-11-25) — plain
-    video + one audio track only.
+    Subtitles are saved as a separate `<name>.srt` next to the video (not muxed).
 
     `on_progress(label, yt_dlp_progress_dict)` is called from the download
     thread; label is "video" or "audio".
@@ -618,10 +617,6 @@ def download(plan: dict, out_dir: str, quality: str | None = None,
                 _phase(on_progress, "audio"),
             )
 
-        subpath = None
-        if want_subs:
-            subpath = _download_subs(plan, tmp, referer)
-
         suffix = f" ({year})" if year else ""
         res = f" [{q['key']}]" if q["key"] != "original" else ""
         out_path = os.path.join(out_dir, f"{title}{suffix}{res}.mp4")
@@ -629,16 +624,12 @@ def download(plan: dict, out_dir: str, quality: str | None = None,
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", vpath]
         if apath:
             cmd += ["-i", apath]
-        if subpath:
-            cmd += ["-i", subpath]
         cmd += ["-map", "0:v:0"]
         if apath:
             cmd += ["-map", "1:a:0"]
         else:
             # No separate audio rendition: the provider muxed it into the video.
             cmd += ["-map", "0:a?"]
-        if subpath:
-            cmd += ["-map", "2:0", "-c:s", "mov_text", "-metadata:s:s:0", "language=eng"]
         cmd += ["-c", "copy", "-movflags", "+faststart", "-metadata", f"title={plan['title']}"]
         cmd += [out_path]
         _run(cmd)
@@ -650,34 +641,49 @@ def download(plan: dict, out_dir: str, quality: str | None = None,
                 f"frameXTV: stream produced only {dur:.0f}s / {size / 1e6:.1f} MB "
                 "— provider served a stub, not the title"
             )
-        return out_path, size
+        srt = None
+        if want_subs:
+            tmp_srt = _download_subs(plan, tmp, referer)
+            if tmp_srt:
+                srt = os.path.splitext(out_path)[0] + ".srt"
+                shutil.copyfile(tmp_srt, srt)
+        return out_path, size, srt
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def pick_sub(plan: dict) -> dict | None:
+    """Best subtitle track: English (default first), else the default, else any."""
+    subs = [s for s in (plan.get("subs") or []) if s.get("url")]
+    if not subs:
+        return None
+    eng = [s for s in subs if (s.get("lang") or "").lower().startswith("en")]
+    for pool in (eng, subs):
+        for s in pool:
+            if s.get("isDefault"):
+                return s
+        if pool:
+            return pool[0]
+    return None
+
+
 def _download_subs(plan: dict, tmp: str, referer: str) -> str | None:
-    subs = plan.get("subs") or []
-    chosen = None
-    for s in subs:
-        if s.get("isDefault") and s.get("lang", "").startswith("en"):
-            chosen = s
-            break
-    if not chosen:
-        for s in subs:
-            if s.get("lang", "").startswith("en"):
-                chosen = s
-                break
+    """Fetch the chosen subtitle track and convert it to SRT in `tmp`."""
+    chosen = pick_sub(plan)
     if not chosen:
         return None
     try:
         r = _get(chosen["url"], headers={"Referer": referer})
         if r.status_code != 200 or not r.text.strip():
             return None
-        raw = os.path.join(tmp, "subs.raw")
+        body = r.text
+        # The API labels every track `vtt` but serves plain SRT too.
+        fmt = "webvtt" if body.lstrip().upper().startswith("WEBVTT") else "srt"
+        raw = os.path.join(tmp, "subs.dl")
         with open(raw, "w", encoding="utf-8", errors="replace") as f:
-            f.write(r.text)
+            f.write(body)
         srt = os.path.join(tmp, "subs.srt")
-        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", raw, srt])
+        _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", fmt, "-i", raw, srt])
         return srt if os.path.exists(srt) else None
     except Exception as e:  # noqa: BLE001 - subs are optional
         logger.info(f"frameXTV subs skipped: {e}")

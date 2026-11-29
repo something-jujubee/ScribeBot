@@ -1514,7 +1514,7 @@ async def _framex_run(status_msg, context, token, qkey, akey=None):
 
     try:
         fut = asyncio.ensure_future(asyncio.to_thread(
-            framex_download, plan, VIDEO_DL_PATH, qkey, akey, False, on_progress
+            framex_download, plan, VIDEO_DL_PATH, qkey, akey, True, on_progress
         ))
         while True:
             done, _ = await asyncio.wait({fut}, timeout=5)
@@ -1523,7 +1523,7 @@ async def _framex_run(status_msg, context, token, qkey, akey=None):
             with contextlib.suppress(Exception):
                 # rate limit / message deleted — keep downloading
                 await status_msg.edit_text(f"{header}\n{_fx_status_line(state)}", parse_mode=None)
-        path, size = fut.result()
+        path, size, srt = fut.result()
     except Exception as e:
         logger.error(f"frameXTV download failed ({qkey}/{akey}): {e}")
         await status_msg.edit_text(f"❌ Download failed: {str(e)[:250]}", parse_mode=None)
@@ -1532,6 +1532,18 @@ async def _framex_run(status_msg, context, token, qkey, akey=None):
         context.bot_data.pop(f"fx_{token}", None)
 
     await _deliver_downloaded_video(status_msg, path, f"{title} [{qkey}]", size)
+    if srt:
+        try:
+            with open(srt, "rb") as f:
+                await status_msg.reply_document(
+                    document=f, filename=os.path.basename(srt),
+                    caption=f"📝 Subtitles — {title}",
+                )
+        except Exception as e:  # noqa: BLE001 - the video is already delivered
+            logger.warning(f"frameXTV srt send failed: {e}")
+            await status_msg.reply_text(
+                f"📝 Subtitles saved on the server: {srt}", parse_mode=None
+            )
 
 
 # One framex download at a time: extra links wait here and report their position.
@@ -2133,7 +2145,7 @@ async def api_dl(request: web.Request) -> web.Response:
             plan = await asyncio.to_thread(framex_build_plan, url)
             quality = data.get("quality") or "best"
             audio = data.get("audio")
-            path, size = await asyncio.to_thread(
+            path, size, srt = await asyncio.to_thread(
                 framex_download, plan, VIDEO_DL_PATH, quality, audio
             )
             host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
@@ -2146,6 +2158,7 @@ async def api_dl(request: web.Request) -> web.Response:
                 "qualities": [q["key"] for q in plan["qualities"]],
                 "audios": [a["key"] for a in plan["audios"] if a.get("playlist")],
                 "video_path": path,
+                "srt_path": srt,
                 "host_path": host_path,
                 "size_bytes": size,
             })
