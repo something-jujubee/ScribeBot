@@ -1,10 +1,12 @@
 import os
 import shutil
+import contextlib
 import hashlib
 import logging
 import asyncio
 import tempfile
 import time
+from functools import partial
 from dotenv import load_dotenv
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters, ContextTypes, CallbackQueryHandler
@@ -29,6 +31,7 @@ from utils.obsidian import save_as_html, save_webpage_as_html, save_uploaded_as_
 from utils.rate_limiter import PROCESSING_LOCK, PROCESSING_STATUS, COOLDOWN_SECONDS, CURRENT_JOB, reset_job, start_job, update_job_step
 from utils.job_queue import get_job_queue, JobSpec
 from utils.scraper import is_media_url, is_instagram_url, scrape_url
+from utils.framex import is_framex_url, build_plan as framex_build_plan, download as framex_download
 from utils.segmenter import (
     get_media_duration,
     split_media_into_chunks,
@@ -71,7 +74,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "You can also send me video, audio, or voice messages directly. "
         "Long files (\u003e5 min) are auto-split into segments for full context preservation.\n\n"
         "I can also scrape Reddit posts and news articles — send me any link!\n\n"
-        f"Backend: Ollama / {provider} + faster-whisper (local transcription)"
+        f"Backend: OpenRouter / {provider} + faster-whisper (local transcription)"
     )
 
 
@@ -91,6 +94,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = update.message.text
     if not url.startswith("http"):
         await update.message.reply_text("Please send a valid URL.")
+        return
+
+    if is_framex_url(url):
+        # Resolve in the background so more links can be pasted meanwhile.
+        context.application.create_task(framex_offer(update.message, context, url))
         return
 
     h = _url_hash(url)
@@ -1182,10 +1190,8 @@ async def worker_loop(app):
             logger.info(f"Worker finished job {job.job_id}")
         except Exception as e:
             logger.error(f"Worker error: {e}")
-            try:
+            with contextlib.suppress(Exception):
                 job_queue.mark_done()
-            except Exception:
-                pass
             await asyncio.sleep(5)
 
 async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1410,6 +1416,205 @@ async def convert_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ════════════════════════════════════════════════════════════════════
+# frameXTV — resolve a watch link, let the user pick quality/audio,
+#            then download straight into downloads/video/
+# ════════════════════════════════════════════════════════════════════
+
+def _fx_label(plan, qkey):
+    for q in plan["qualities"]:
+        if q["key"] == qkey:
+            return q["label"]
+    return qkey
+
+
+def _fx_audio_label(plan, akey):
+    if not akey:
+        return "default"
+    for a in plan["audios"]:
+        if a["key"] == akey:
+            return a["label"]
+    return akey
+
+
+async def framex_offer(reply_to, context, url):
+    """Resolve the link and show quality buttons."""
+    status = await reply_to.reply_text("🔎 Resolving frameXTV stream…")
+    try:
+        plan = await asyncio.to_thread(framex_build_plan, url)
+    except Exception as e:
+        logger.error(f"frameXTV plan failed for {url}: {e}")
+        await status.edit_text(
+            f"❌ Couldn't resolve that frameXTV link:\n{str(e)[:600]}", parse_mode=None
+        )
+        return
+
+    token = hashlib.md5(f"{url}{time.time()}".encode()).hexdigest()[:10]
+    context.bot_data[f"fx_{token}"] = plan
+
+    title = plan["title"] + (f" ({plan['year']})" if plan.get("year") else "")
+    audios = [a for a in plan["audios"] if a.get("playlist")]
+    audio_line = ", ".join(a["label"] for a in audios) or "no audio track"
+
+    rows = []
+    for q in plan["qualities"]:
+        rows.append([InlineKeyboardButton(
+            f"⬇️ {q['label']}", callback_data=f"fxq_{token}_{q['key']}"
+        )])
+    rows.append([InlineKeyboardButton("✖️ Cancel", callback_data=f"fxc_{token}")])
+
+    await status.edit_text(
+        f"🎬 {title}\n"
+        f"🎧 Audio available: {audio_line}\n\n"
+        f"Pick a quality — the file is saved to downloads/video/ on the server:",
+        parse_mode=None,
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+def _fx_progress(state: dict, label: str, d: dict) -> None:
+    """Fold one yt-dlp progress dict into the status state.
+
+    Runs in the download thread, so it must not touch anything async —
+    `state` is a plain dict the poller reads.
+    """
+    if d.get("status") not in ("downloading", "finished"):
+        return
+    state["label"] = label
+    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+    got = d.get("downloaded_bytes") or 0
+    if d.get("status") == "finished":
+        state["pct"] = 100.0
+    elif total and got:
+        state["pct"] = min(99.0, got * 100 / total)
+    if got:
+        state["size"] = f"{got / 1e6:.0f}" + (f"/{total / 1e6:.0f}" if total else "") + " MB"
+
+
+def _fx_status_line(state: dict) -> str:
+    if state["pct"] is None:
+        return f"⬇️ {state['label']} {state['size']}".strip()
+    return f"{_progress_bar(state['pct'])}  {state['label']} {state['size']}".strip()
+
+
+async def _framex_run(status_msg, context, token, qkey, akey=None):
+    """Download the chosen quality and deliver it."""
+    plan = context.bot_data.get(f"fx_{token}")
+    if not plan:
+        await status_msg.edit_text("⌛ That link expired — send it again.", parse_mode=None)
+        return
+
+    title = plan["title"] + (f" ({plan['year']})" if plan.get("year") else "")
+    qlabel = _fx_label(plan, qkey)
+    alabel = _fx_audio_label(plan, akey)
+    header = f"⬇️ Downloading {title}\n📺 {qlabel} · 🎧 {alabel}"
+    state = {"label": "video", "pct": None, "size": ""}
+
+    def on_progress(label, d):
+        _fx_progress(state, label, d)
+
+    try:
+        fut = asyncio.ensure_future(asyncio.to_thread(
+            framex_download, plan, VIDEO_DL_PATH, qkey, akey, False, on_progress
+        ))
+        while True:
+            done, _ = await asyncio.wait({fut}, timeout=5)
+            if done:
+                break
+            with contextlib.suppress(Exception):
+                # rate limit / message deleted — keep downloading
+                await status_msg.edit_text(f"{header}\n{_fx_status_line(state)}", parse_mode=None)
+        path, size = fut.result()
+    except Exception as e:
+        logger.error(f"frameXTV download failed ({qkey}/{akey}): {e}")
+        await status_msg.edit_text(f"❌ Download failed: {str(e)[:250]}", parse_mode=None)
+        return
+    finally:
+        context.bot_data.pop(f"fx_{token}", None)
+
+    await _deliver_downloaded_video(status_msg, path, f"{title} [{qkey}]", size)
+
+
+# One framex download at a time: extra links wait here and report their position.
+FX_QUEUE = asyncio.Queue()
+_fx_worker_task = None
+_fx_busy = False
+
+
+async def _framex_worker():
+    global _fx_busy
+    while True:
+        job = await FX_QUEUE.get()
+        _fx_busy = True
+        try:
+            await job()
+        except Exception as e:  # noqa: BLE001 - never kill the worker
+            logger.error(f"frameXTV worker: {e}")
+        finally:
+            _fx_busy = False
+            FX_QUEUE.task_done()
+
+
+def _framex_enqueue(job) -> int:
+    """Queue a download job. Returns how many downloads are ahead of it (0 = starts now)."""
+    global _fx_worker_task
+    if _fx_worker_task is None or _fx_worker_task.done():
+        _fx_worker_task = asyncio.get_running_loop().create_task(_framex_worker())
+    ahead = FX_QUEUE.qsize() + (1 if _fx_busy else 0)
+    FX_QUEUE.put_nowait(job)
+    return ahead
+
+
+async def _framex_queue_download(status_msg, context, token, qkey, akey):
+    """Queue behind the running download and tell the user where they are."""
+    ahead = _framex_enqueue(partial(_framex_run, status_msg, context, token, qkey, akey))
+    if ahead:
+        await status_msg.edit_text(
+            f"⚖️ Queued — {ahead} download(s) ahead of you. "
+            f"This one starts automatically.",
+            parse_mode=None,
+        )
+
+
+async def framex_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Quality → (audio) → download button flow."""
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    if data.startswith("fxc_"):
+        context.bot_data.pop(f"fx_{data[4:]}", None)
+        await query.edit_message_text("Cancelled.", parse_mode=None)
+        return
+
+    if data.startswith("fxq_"):
+        _, token, qkey = data.split("_", 2)
+        plan = context.bot_data.get(f"fx_{token}")
+        if not plan:
+            await query.edit_message_text("⌛ That link expired — send it again.", parse_mode=None)
+            return
+        audios = [a for a in plan["audios"] if a.get("playlist")]
+        if len(audios) > 1:
+            rows = [[InlineKeyboardButton(
+                f"🎧 {a['label']}" + (" (default)" if a["default"] else ""),
+                callback_data=f"fxa_{token}_{qkey}_{a['key']}",
+            )] for a in audios]
+            rows.append([InlineKeyboardButton("✖️ Cancel", callback_data=f"fxc_{token}")])
+            await query.edit_message_text(
+                "🎧 Which audio track?",
+                parse_mode=None,
+                reply_markup=InlineKeyboardMarkup(rows),
+            )
+            return
+        akey = audios[0]["key"] if audios else None
+        await _framex_queue_download(query.message, context, token, qkey, akey)
+        return
+
+    if data.startswith("fxa_"):
+        _, token, qkey, akey = data.split("_", 3)
+        await _framex_queue_download(query.message, context, token, qkey, akey)
+
+
+# ════════════════════════════════════════════════════════════════════
 # /dl — Download video as-is (no re-encode), any site yt-dlp supports
 #       (covers everything Video DownloadHelper does, and more)
 # ════════════════════════════════════════════════════════════════════
@@ -1486,6 +1691,10 @@ async def dl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Please send a valid URL.")
         return
 
+    if is_framex_url(url):
+        await framex_offer(update.message, context, url)
+        return
+
     status_msg = await update.message.reply_text("⬇️ Downloading video as-is (original quality)...")
 
     try:
@@ -1550,6 +1759,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "`/switch` — Toggle AI backend\n"
         "`/convert <url>` — Download YouTube as MP3\n"
         "`/dl <url>` — Download video as-is (original quality, any site)\n"
+        "`/dl <framextv link>` — frameXTV: pick quality + audio, saved to downloads/video/\n"
         "**Panorama Stitch**\n"
         "`/pano [DSCxxxxx]` — Start pano stitch from Taildrop JPGs\n"
         "`/pstatus` — Show live pano progress (includes job ID)\n"
@@ -1628,7 +1838,7 @@ async def pano_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             import httpx
             for _ in range(120):  # max 10 min polling
                 await asyncio.sleep(5)
-                try:
+                with contextlib.suppress(Exception):  # keep polling — transient errors happen
                     async with httpx.AsyncClient(timeout=10) as c:
                         r = await c.get(f"{PHOTO_TOOLS_API}/api/jobs/{jid}")
                     if r.status_code != 200:
@@ -1668,8 +1878,6 @@ async def pano_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         return
 
                     await msg_obj.edit_text(poll_msg, parse_mode=None)
-                except Exception:
-                    pass  # keep polling — transient errors happen
 
         asyncio.create_task(poll_progress(status_msg, job_id))
 
@@ -1920,6 +2128,31 @@ async def api_dl(request: web.Request) -> web.Response:
     if not url:
         return web.json_response({"error": "url is required"}, status=400)
 
+    if is_framex_url(url):
+        try:
+            plan = await asyncio.to_thread(framex_build_plan, url)
+            quality = data.get("quality") or "best"
+            audio = data.get("audio")
+            path, size = await asyncio.to_thread(
+                framex_download, plan, VIDEO_DL_PATH, quality, audio
+            )
+            host_path = os.path.abspath(path).replace("/app/", "/home/pbr/apps/scribe-bot/")
+            logger.info(f"API /dl frameXTV: {plan['title']} [{quality}] → {path} ({size} bytes)")
+            return web.json_response({
+                "status": "ok",
+                "title": plan["title"],
+                "year": plan.get("year") or "",
+                "quality": quality,
+                "qualities": [q["key"] for q in plan["qualities"]],
+                "audios": [a["key"] for a in plan["audios"] if a.get("playlist")],
+                "video_path": path,
+                "host_path": host_path,
+                "size_bytes": size,
+            })
+        except Exception as e:
+            logger.error(f"API /dl frameXTV failed: {e}")
+            return web.json_response({"error": str(e)[:300]}, status=500)
+
     try:
         path, title, size = await asyncio.to_thread(
             download_video_original, url, VIDEO_DL_PATH, COOKIES_FILE
@@ -1956,6 +2189,7 @@ if __name__ == "__main__":
     application.add_handler(CommandHandler("pstatus", pstatus_command))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CallbackQueryHandler(mode_callback, pattern="^mode_"))
+    application.add_handler(CallbackQueryHandler(framex_callback, pattern="^fx"))
     application.add_handler(CallbackQueryHandler(retry_callback, pattern="^retry_"))
     application.add_handler(CallbackQueryHandler(upload_mode_callback, pattern="^upload_"))
     application.add_handler(CallbackQueryHandler(inbox_callback, pattern="^inbox_"))

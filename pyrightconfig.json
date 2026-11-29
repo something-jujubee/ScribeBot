@@ -1,0 +1,13 @@
+{
+  "include": ["main.py", "utils"],
+  "pythonVersion": "3.11",
+  "typeCheckingMode": "basic",
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalSubscript": "none",
+  "reportOptionalCall": "none",
+  "reportArgumentType": "none",
+  "reportAttributeAccessIssue": "none",
+  "reportCallIssue": "none",
+  "reportPossiblyUnboundVariable": "none",
+  "reportMissingImports": "warning"
+}
